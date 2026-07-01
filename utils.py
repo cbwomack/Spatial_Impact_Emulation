@@ -1,0 +1,509 @@
+import pandas as pd
+from fair import FAIR
+from fair.io import read_properties
+from fair.interface import fill, initialise
+import numpy as np
+import pickle
+
+import xarray as xr
+import matplotlib.pyplot as plt
+from scipy import stats
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from cartopy.util import add_cyclic_point
+import matplotlib.gridspec as gridspec
+
+## Setup plots
+#plt.rcParams['figure.figsize'] = [12, 4]
+#plt.rcParams.update({'font.size': 16})
+#plt.rcParams.update({
+#  "text.usetex": True,
+#  "font.family": "sans-serif",
+#  "font.sans-serif": ["Helvetica Light"],
+#})
+
+def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year, model='MPI-ESM1-2-LR'):
+
+    n_members = df_co2_equiv.shape[1]
+    scenario_names = [f"Member_{i}" for i in df_co2_equiv.columns]
+
+    # Time setup
+    start_year = 1850
+    end_year = df_co2_equiv.index.max()
+
+    # Create FaIR instance just to get historiacl
+    f_ref = FAIR()
+    f_ref.define_time(start_year, end_year + 1, 1)
+    f_ref.define_scenarios(['ssp245'])
+    f_ref.define_configs([model])
+    species, properties = read_properties()
+    f_ref.define_species(species, properties)
+    f_ref.allocate()
+    f_ref.fill_species_configs()
+    f_ref.fill_from_rcmip()
+
+    # Create FaIR ensemble
+    f = FAIR()
+    f.define_time(start_year, end_year + 1, 1)
+    f.define_scenarios(scenario_names)
+    f.define_configs([model])
+    f.define_species(species, properties)
+    f.allocate()
+    f.species_configs = f_ref.species_configs
+    f.forcing[:] = np.tile(f_ref.forcing.values, (1, n_members, 1, 1))
+
+    # Grab historical data from reference
+    EPPA_start_idx = np.where(f.timepoints == EPPA_start_year)[0][0]
+    hist_data = f_ref.emissions[:EPPA_start_idx, 0, 0, :].values # Shape: [time, specie]
+    
+    # Brodcast historical data to ensemble
+    history_broadcasted = np.tile(hist_data[:, np.newaxis, np.newaxis, :], (1, n_members, 1, 1))
+    f.emissions[:EPPA_start_idx, :, :, :] = history_broadcasted
+
+    # Zero out future emisisons and replace with EPPA
+    f.emissions[EPPA_start_idx:, :, :, :] = 0
+    co2_ffi_idx = f.species.index('CO2 FFI')
+    f.emissions[EPPA_start_idx:, :, 0, co2_ffi_idx] = df_co2_equiv.values
+
+    # MPI parameters
+    params = {
+        'ocean_heat_capacity': [5.1522213710251, 10.6633777019278, 94.8353723689027],
+        'ocean_heat_transfer': [1.40141603300644, 1.94699560635135, 1.07437754098766],
+        'deep_ocean_efficacy': 1.26103647164075, 
+        'gamma_autocorrelation': 2.40273170969142,
+        'sigma_eta': 0.466031501856091,
+        'sigma_xi': 0.714647137414637,
+        'forcing_4co2': 8.93174508612175,
+        'stochastic_run': False,
+        'use_seed': True,
+        'seed': 42
+    }
+
+    # Fill climate configurations
+    for param, value in params.items():
+        fill(f.climate_configs[param], value, config='MPI-ESM1-2-LR')
+
+    initialise(f.concentration, f.species_configs['baseline_concentration'])
+    initialise(f.forcing, 0)
+    initialise(f.temperature, 0)
+    initialise(f.cumulative_emissions, 0)
+    initialise(f.airborne_emissions, 0)
+
+    f.run()
+    
+    return f
+
+def load_EPPA_emissions(file_path, start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_name=None):
+    """
+    Loads emissions data, selects n_members, and interpolates to annual steps.
+    Returns a DataFrame with Years as the index and Ensemble Members as columns.
+    """
+    # 1. Define the specific years present in the columns
+    # [2007, 2010, 2015, ..., 2100]
+    if start_year == 2007:
+        years = [2007] + list(range(2010, 2105, 5))
+    elif start_year == 2020:
+        years = [2020] + list(range(2025, 2105, 5))
+    
+    # 2. Load the specific columns (dropping labels and 'sum')
+    # We cast years to string to match CSV headers
+    if is_csv:
+        df = pd.read_csv(file_path, usecols=[str(y) for y in years])
+    else:
+        df = pd.read_excel(file_path, sheet_name=sheet_name, usecols=[str(y) for y in years])
+    
+    mask = df != 'Eps'
+    df = df[mask.all(axis=1)]
+    df = df.dropna(how='all')
+    
+    # 3. Slice the requested number of ensemble members (rows)
+    if n_members is not None:
+        df = df.iloc[:n_members]
+
+    # 4. Transpose so Years are the Index (required for interpolation)
+    df = df.apply(pd.to_numeric, errors='coerce')
+    df = df.T
+    df.index = df.index.astype(int)
+
+    # 5. Reindex to full annual range (2007-2100) and fill gaps linearly
+    df_annual = df.reindex(range(start_year, 2101)).interpolate(method='linear')
+
+    if save:
+        save_path = f'data/EPPA_processed/{save_name}'
+        if not is_csv:
+            save_path += f'_{sheet_name}'
+        with open(save_path + '.pkl', "wb") as f:
+            pickle.dump(df_annual, f)
+
+    return df_annual/1000
+
+def add_wet_bulb(ds):
+    """
+    Adds 'wet_bulb' variable to the dataset using Stull (2011).
+    Assumes 'tas' is in Celsius and 'hurs' is in Percent (0-100).
+    """
+    T = ds['tas']
+    RH = ds['hurs'] 
+
+    T_valid = T.where((T >= -20) & (T <= 50))
+    RH_valid = RH.where((RH >= 5) & (RH <= 99))
+    
+    # Stull (2011)
+    term1 = T_valid * np.arctan(0.151977 * (RH_valid + 8.313659)**0.5)
+    term2 = np.arctan(T_valid + RH_valid)
+    term3 = np.arctan(RH_valid - 1.676331)
+    term4 = 0.00391838 * (RH_valid)**1.5 * np.arctan(0.023101 * RH_valid)
+    term5 = 4.686035
+    
+    wet_bulb = term1 + term2 - term3 + term4 - term5
+
+    ds['wet_bulb'] = wet_bulb
+    ds['wet_bulb'].attrs = {
+        "units": "degC",
+        "long_name": "Wet Bulb Temperature",
+        "comment": "Calculated using Stull (2011) approximation"
+    }
+    
+    return ds
+
+def add_fosberg_index(ds):
+    """
+    Adds 'ffwi' (Fosberg Fire Weather Index) to the dataset.
+    
+    Variables required in ds:
+      - 'tas': Temperature in Celsius
+      - 'hurs': Relative Humidity in Percent (0-100)
+      - 'sfcWind': Surface Wind Speed in m/s (will be converted to mph/kmh as needed)
+      
+    Formula Reference:
+      Fosberg, M. A. (1978). Weather based indices of fire occurrence. 
+      USDA Forest Service Research Paper PSW-134.
+    """
+    
+    # 1. Extract Variables
+    T = ds['tas']       # deg C
+    RH = ds['hurs']     # %
+    U_ms = ds['sfcWind'] # m/s
+    
+    # 2. Convert Units
+    # FFWI uses Fahrenheit and MPH empirically
+    T_F = (T * 9/5) + 32
+    U_mph = U_ms * 2.23694
+    
+    # 3. Calculate Equilibrium Moisture Content (EMC)
+    # The FFWI relies on the moisture content of fine fuels.
+    # Note: These piece-wise functions are standard for FFWI.
+    
+    # We use xarray's `where` for conditional logic to handle the array operations
+    
+    # Condition 1: RH < 10%
+    emc_low = 0.03229 + 0.281073 * RH - 0.000578 * RH * T_F
+    
+    # Condition 2: 10% <= RH <= 50%
+    emc_mid = 2.22749 + 0.160107 * RH - 0.01478 * T_F
+    
+    # Condition 3: RH > 50%
+    emc_high = 21.0606 + 0.005565 * RH**2 - 0.00035 * RH * T_F - 0.483199 * RH
+    
+    # Combine into single EMC array
+    EMC = xr.where(RH < 10, emc_low, 
+                   xr.where(RH <= 50, emc_mid, emc_high))
+    
+    # 4. Calculate Fuel Moisture Correction (n)
+    # This represents the "drying rate"
+    eta = 1 - 2 * (EMC / 30.0) + 1.5 * (EMC / 30.0) ** 2 - 0.5 * (EMC / 30.0) ** 3
+    
+    # 5. Calculate the Index (FFWI)
+    # FFWI = n * sqrt(1 + U^2) / 0.3002
+    # This non-linear term sqrt(1 + U^2) is why mean-winds fail to capture risk!
+    
+    ffwi = eta * np.sqrt(1 + U_mph ** 2) / 0.3002
+    
+    # 6. Clip negative values (physically impossible)
+    ffwi = ffwi.where(ffwi > 0, 0)
+
+    # 7. Add to Dataset
+    ds['ffwi'] = ffwi
+    ds['ffwi'].attrs = {
+        "units": "1", # Dimensionless index
+        "long_name": "Fosberg Fire Weather Index",
+        "description": "Metric of fire weather potential based on temp, humidity, and wind.",
+        "thresholds": "Low: <20, Moderate: 20-30, High: 30-50, Very High: >50"
+    }
+    
+    return ds
+
+def fdr_threshold(p_values, q):
+    """
+    Compute the False Discovery Rate (FDR) significance threshold using the Benjamini-Hochberg procedure.
+
+    Parameters:
+    -----------
+    q : float
+        The desired false discovery rate (FDR) threshold (e.g., 0.05 for 5% FDR control).
+    
+    p_values : np.ndarray
+        A NumPy array containing the p-values from multiple hypothesis tests.
+
+    Returns:
+    --------
+    α : float
+        The FDR-adjusted significance threshold. This is the largest p-value that satisfies the
+        Benjamini-Hochberg condition. Hypotheses with p-values ≤ α are considered significant.
+    """
+
+    # Flatten p-values to a 1D array
+    p_values = p_values.flatten()
+
+    # Sort p-values in ascending order
+    p_values.sort()
+
+    # Number of hypotheses (tests)
+    n = len(p_values)
+
+    # Add a zero at the start of the sorted p-values for indexing convenience
+    p_values = np.concatenate([[0], p_values])
+
+    # Compute Benjamini-Hochberg rejection criteria
+    rejects = p_values <= q * np.arange(0, n + 1) / n
+
+    # Find the last p-value that satisfies the condition and use it as α
+    alpha = p_values[rejects][-1]
+    return alpha
+
+def compare_warming_levels(emulator, gmst_1, gmst_2, month, n_samples=50, fdr_q=0.05):
+    """
+    Compare two warming levels for ALL variables (tas, pr, hurs, sfcWind) using the emulator.
+    
+    Parameters:
+    -----------
+    emulator : object
+        The instantiated climemu emulator.
+    gmst_1, gmst_2 : float
+        The global mean surface temperature anomalies to compare (e.g., 0.85 vs 2.0).
+    month : int
+        The month index (1=Jan, 7=Jul).
+    n_samples : int
+        Number of realizations (members) to generate.
+    fdr_q : float
+        The False Discovery Rate threshold (alpha).
+        
+    Returns:
+    --------
+    ds_stats : xr.Dataset
+        A dataset containing the statistical results (diff, p_value, significance mask)
+        for all variables.
+    """
+    
+    # 1. Compile/Prepare Emulator (if dynamic recompilation is needed)
+    # emulator.compile(n_samples=n_samples) 
+
+    # 2. Generate Realizations ONCE (Returns xr.Dataset with dims: member, lat, lon)
+    #    This is the most computationally expensive part, so we do it only once.
+    print(f"Generating {n_samples} samples for GMST={gmst_1}...")
+    ds_1 = emulator(gmst_1, month, xarray=True)
+    
+    print(f"Generating {n_samples} samples for GMST={gmst_2}...")
+    ds_2 = emulator(gmst_2, month, xarray=True)
+
+    # 3. Define variables to loop over
+    #    Auto-detect variables in the dataset that have 'member' dimension, 
+    #    or define a fixed list like ['tas', 'pr', 'hurs', 'sfcWind']
+    variables = [v for v in ds_1.data_vars if 'member' in ds_1[v].dims]
+    
+    print(f"Analyzing variables: {variables}")
+
+    # Dictionary to hold data variables for the final dataset
+    data_vars_dict = {}
+
+    # 4. Loop through each variable and compute statistics
+    for var_name in variables:
+        print(f"  > Processing {var_name}...")
+        
+        vals_1 = ds_1[var_name].values
+        vals_2 = ds_2[var_name].values
+
+        # A. Compute Welch's t-test (Independent samples, unequal variance)
+        #    axis=0 corresponds to the 'member' dimension
+        t_stat, p_values = stats.ttest_ind(vals_2, vals_1, axis=0, equal_var=False)
+        
+        # B. Calculate Mean Difference (Signal: gm_2 - gm_1)
+        mean_diff = np.mean(vals_2, axis=0) - np.mean(vals_1, axis=0)
+
+        # C. Apply FDR Correction
+        fdr_alpha = fdr_threshold(p_values, fdr_q)
+        print(f"    FDR Threshold (alpha) for {var_name}: {fdr_alpha:.6e}")
+
+        # D. Create Significance Mask
+        sig_mask = np.where(np.isnan(p_values), False, p_values <= fdr_alpha)
+
+        # E. Store results in the dictionary
+        data_vars_dict[f"{var_name}_diff"] = (("lat", "lon"), mean_diff)
+        data_vars_dict[f"{var_name}_p_value"] = (("lat", "lon"), p_values)
+        data_vars_dict[f"{var_name}_significant"] = (("lat", "lon"), sig_mask.astype(int))
+        data_vars_dict[f"{var_name}_fdr_threshold"] = ((), fdr_alpha)
+
+    # 5. Package Output
+    #    We keep the lat/lon coordinates from the generated dataset
+    coords = {k: v for k, v in ds_1.coords.items() if k != 'member'}
+    
+    ds_stats = xr.Dataset(
+        data_vars=data_vars_dict,
+        coords=coords,
+        attrs={
+            "description": f"Comparison of all variables at GMST {gmst_1} vs {gmst_2}",
+            "month": month,
+            "n_samples": n_samples,
+            "fdr_q": fdr_q
+        }
+    )
+
+    return ds_stats
+
+## PLots
+
+def plot_significance_map(ds, variable, ax=None, title=None, units=None, cmap=None):
+    """
+    Plot a single variable's difference with significance hatching.
+    Now supports passing an 'ax' argument for subplotting.
+    """
+    
+    # --- Smart Variable Detection ---
+    # If user passes 'tas', but dataset only has 'tas_diff', find it.
+    if variable not in ds:
+        if f"{variable}_diff" in ds:
+            plot_var = f"{variable}_diff"
+            sig_var = f"{variable}_significant"
+        else:
+            raise KeyError(f"Variable '{variable}' or '{variable}_diff' not found in dataset.")
+    else:
+        plot_var = variable
+        # Try to deduce significance variable name
+        base_name = variable.replace('_diff', '')
+        sig_var = f"{base_name}_significant"
+    
+    # Default Colormaps based on variable type
+    if cmap is None:
+        if 'tas' in plot_var: cmap = 'RdBu_r'   # Red=Hot
+        elif 'pr' in plot_var: cmap = 'BrBG'    # Brown=Dry, Green=Wet
+        elif 'hurs' in plot_var: cmap = 'BrBG'
+        else: cmap = 'viridis'
+
+    # --- Extract Data ---
+    data = ds[plot_var]
+    mask = ds[sig_var].values
+    lat = ds['lat']
+    lon = ds['lon']
+
+    data_cyc, lon_cyc = add_cyclic_point(data, coord=lon)
+    mask_cyc, _ = add_cyclic_point(mask, coord=lon)
+
+    # --- Setup Plot ---
+    # If no axis is provided, create a new figure
+    if ax is None:
+        fig = plt.figure(figsize=(10, 5))
+        ax = plt.axes(projection=ccrs.Robinson())
+    
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.8)
+    #ax.add_feature(cfeature.BORDERS, linestyle=':', alpha=0.5)
+
+    # --- Plot Data ---
+    # Smart colorbar scaling (centered for diffs)
+    vmax = np.max(np.abs(data.values))
+    # Avoid zero-division if diff is exactly 0 everywhere
+    if vmax == 0: vmax = 0.1 
+    
+    im = ax.pcolormesh(lon_cyc, lat, data_cyc, transform=ccrs.PlateCarree(),
+                       cmap=cmap, vmin=-vmax, vmax=vmax, shading='auto')
+
+    # --- Overlay Significance ---
+    # Hatching: '...' is dots. Levels [0.5, 1.5] ensures we only hatch 1s.
+    ax.contourf(lon_cyc, lat, mask_cyc, levels=[0.5, 1.5], transform=ccrs.PlateCarree(),
+                colors='none', hatches=['...'])
+
+    # --- Aesthetics ---
+    ax.set_title(title if title else f"{plot_var} (Stippled = Sig.)", fontsize=10)
+    
+    # Return mappable so we can make colorbars later if doing subplots
+    return im
+
+def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B):
+    """
+    Plots a 4-variable x 4-column grid.
+    Columns: [Jan Comp A] [Jan Comp B]  |spacer|  [Jul Comp A] [Jul Comp B]
+    """
+    
+    # --- Configuration ---
+    variables = [
+        ('tas', 'Temperature', 'RdBu_r'),
+        ('pr', 'Precipitation', 'BrBG'),
+        ('hurs', 'Rel. Humidity', 'BrBG'),
+        ('sfcWind', 'Surface Wind', 'RdBu_r')
+    ]
+    
+    # Comparison Labels (for top headers)
+    col_labels = [
+        "Jan: Ref vs 1.5°C", 
+        "Jan: 1.5°C vs 2.0°C", 
+        "", # Spacer
+        "Jul: Ref vs 1.5°C", 
+        "Jul: 1.5°C vs 2.0°C"
+    ]
+
+    # --- Setup Figure & Grid ---
+    fig = plt.figure(figsize=(20, 16)) # Large figure for 4x4
+    
+    # GridSpec: 4 Rows, 5 Columns (Middle col is spacer)
+    # width_ratios=[1, 1, 0.1, 1, 1] makes the middle col 10% the width of others
+    gs = gridspec.GridSpec(4, 5, figure=fig, 
+                           width_ratios=[1, 1, 0.1, 1, 1],
+                           wspace=0.05, # Tight space between paired cols
+                           hspace=0.2)  # Space between variable rows
+
+    # --- Main Loop ---
+    for row_idx, (var_code, var_name, cmap) in enumerate(variables):
+        
+        # We process the 4 data columns mapping to indices 0, 1, 3, 4 (skipping 2)
+        datasets = [ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B]
+        grid_cols = [0, 1, 3, 4] 
+        
+        for i, (ds, col_idx) in enumerate(zip(datasets, grid_cols)):
+            
+            # Create Axis
+            ax = fig.add_subplot(gs[row_idx, col_idx], projection=ccrs.Robinson())
+            
+            # Use your existing single-plot function
+            # Note: We pass title=None to avoid clutter; we'll add headers manually
+            im = plot_significance_map(
+                ds, 
+                variable=var_code, 
+                ax=ax, 
+                cmap=cmap,
+                title=None 
+            )
+            
+            # --- Column Headers (Only on Row 0) ---
+            if row_idx == 0:
+                ax.set_title(col_labels[col_idx], fontsize=14, pad=15, fontweight='bold')
+
+            # --- Row Labels (Only on Col 0) ---
+            if col_idx == 0:
+                # Place text to the left of the axis
+                ax.text(-0.07, 0.55, var_name, va='center', ha='right', 
+                        rotation='vertical', transform=ax.transAxes, 
+                        fontsize=16, fontweight='bold')
+
+            # --- Colorbars ---
+            # Add a small colorbar to each plot to handle different scales
+            cbar = plt.colorbar(im, ax=ax, orientation='horizontal', 
+                                pad=0.05, shrink=0.9, aspect=40)
+            
+            # Optimize colorbar ticks (max 3 ticks to avoid crowding)
+            # This keeps the plot clean
+            from matplotlib.ticker import MaxNLocator
+            cbar.locator = MaxNLocator(nbins=3) 
+            cbar.update_ticks()
+
+    #plt.suptitle("Climate Impact Emergence: January vs. July", fontsize=20, y=0.96)
+    
+    return fig
