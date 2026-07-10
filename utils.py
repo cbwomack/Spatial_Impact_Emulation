@@ -5,6 +5,9 @@ from fair.interface import fill, initialise
 import numpy as np
 import pickle
 
+import os
+import netCDF4
+
 import xarray as xr
 import matplotlib.pyplot as plt
 from scipy import stats
@@ -13,6 +16,7 @@ import cartopy.feature as cfeature
 from cartopy.util import add_cyclic_point
 import matplotlib.gridspec as gridspec
 
+import climemu
 ## Setup plots
 #plt.rcParams['figure.figsize'] = [12, 4]
 #plt.rcParams.update({'font.size': 16})
@@ -22,7 +26,7 @@ import matplotlib.gridspec as gridspec
 #  "font.sans-serif": ["Helvetica Light"],
 #})
 
-def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year, model='MPI-ESM1-2-LR'):
+def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year_half, model='MPI-ESM1-2-LR'):
 
     n_members = df_co2_equiv.shape[1]
     scenario_names = [f"Member_{i}" for i in df_co2_equiv.columns]
@@ -53,7 +57,7 @@ def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year, model='MPI-ESM1-2-LR'):
     f.forcing[:] = np.tile(f_ref.forcing.values, (1, n_members, 1, 1))
 
     # Grab historical data from reference
-    EPPA_start_idx = np.where(f.timepoints == EPPA_start_year)[0][0]
+    EPPA_start_idx = np.where(f.timepoints == EPPA_start_year_half)[0][0]
     hist_data = f_ref.emissions[:EPPA_start_idx, 0, 0, :].values # Shape: [time, specie]
     
     # Brodcast historical data to ensemble
@@ -66,22 +70,25 @@ def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year, model='MPI-ESM1-2-LR'):
     f.emissions[EPPA_start_idx:, :, 0, co2_ffi_idx] = df_co2_equiv.values
 
     # MPI parameters
-    params = {
-        'ocean_heat_capacity': [5.1522213710251, 10.6633777019278, 94.8353723689027],
-        'ocean_heat_transfer': [1.40141603300644, 1.94699560635135, 1.07437754098766],
-        'deep_ocean_efficacy': 1.26103647164075, 
-        'gamma_autocorrelation': 2.40273170969142,
-        'sigma_eta': 0.466031501856091,
-        'sigma_xi': 0.714647137414637,
-        'forcing_4co2': 8.93174508612175,
-        'stochastic_run': False,
-        'use_seed': True,
-        'seed': 42
-    }
+    if model == "MPI-ESM1-2-LR":
+        params = {
+            'ocean_heat_capacity': [5.1522213710251, 10.6633777019278, 94.8353723689027],
+            'ocean_heat_transfer': [1.40141603300644, 1.94699560635135, 1.07437754098766],
+            'deep_ocean_efficacy': 1.26103647164075, 
+            'gamma_autocorrelation': 2.40273170969142,
+            'sigma_eta': 0.466031501856091,
+            'sigma_xi': 0.714647137414637,
+            'forcing_4co2': 8.93174508612175,
+            'stochastic_run': False,
+            'use_seed': True,
+            'seed': 42
+        }
+    else:
+        raise ValueError(f"Error: model ({model}) not recognized.")
 
     # Fill climate configurations
     for param, value in params.items():
-        fill(f.climate_configs[param], value, config='MPI-ESM1-2-LR')
+        fill(f.climate_configs[param], value, config=model)
 
     initialise(f.concentration, f.species_configs['baseline_concentration'])
     initialise(f.forcing, 0)
@@ -93,16 +100,16 @@ def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year, model='MPI-ESM1-2-LR'):
     
     return f
 
-def load_EPPA_emissions(file_path, start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_name=None):
+def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_name=None):
     """
     Loads emissions data, selects n_members, and interpolates to annual steps.
     Returns a DataFrame with Years as the index and Ensemble Members as columns.
     """
     # 1. Define the specific years present in the columns
     # [2007, 2010, 2015, ..., 2100]
-    if start_year == 2007:
+    if EPPA_start_year == 2007:
         years = [2007] + list(range(2010, 2105, 5))
-    elif start_year == 2020:
+    elif EPPA_start_year == 2020:
         years = [2020] + list(range(2025, 2105, 5))
     
     # 2. Load the specific columns (dropping labels and 'sum')
@@ -126,7 +133,7 @@ def load_EPPA_emissions(file_path, start_year, is_csv=True, sheet_name=None, n_m
     df.index = df.index.astype(int)
 
     # 5. Reindex to full annual range (2007-2100) and fill gaps linearly
-    df_annual = df.reindex(range(start_year, 2101)).interpolate(method='linear')
+    df_annual = df.reindex(range(EPPA_start_year, 2101)).interpolate(method='linear')
 
     if save:
         save_path = f'data/EPPA_processed/{save_name}'
@@ -140,6 +147,7 @@ def load_EPPA_emissions(file_path, start_year, is_csv=True, sheet_name=None, n_m
 def add_wet_bulb(ds):
     """
     Adds 'wet_bulb' variable to the dataset using Stull (2011).
+    https://journals.ametsoc.org/view/journals/apme/50/11/jamc-d-11-0143.1.xml
     Assumes 'tas' is in Celsius and 'hurs' is in Percent (0-100).
     """
     T = ds['tas']
@@ -507,3 +515,68 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B):
     #plt.suptitle("Climate Impact Emergence: January vs. July", fontsize=20, y=0.96)
     
     return fig
+
+# ============================================================
+# MIT Earth Sampler helper functions
+# ============================================================
+
+def open_appendable_nc(path, sample, variables):
+    """Open or create a netCDF4 file for incremental trajectory appending.
+    If `path` exists, reopens in append mode.  Otherwise creates the file with
+    an unlimited ``forcing`` dimension and fixed (year, member, lat, lon) dims
+    whose sizes and coordinates come from `sample` (an xarray Dataset for one
+    trajectory).  Data variables are chunked so each forcing slice is contiguous.
+    """
+
+    if os.path.exists(path):
+        return netCDF4.Dataset(path, "a")
+
+    nc = netCDF4.Dataset(path, "w")
+    nc.createDimension("forcing", None)  # unlimited
+    nc.createVariable("forcing", "i4", ("forcing",))
+
+    sample_dims = tuple(sample.dims)
+    for d in sample_dims:
+        nc.createDimension(d, sample.sizes[d])
+
+    dtype_map = {"year": "i4", "month": "i4", "member": "i4", "lat": "f4", "lon": "f4"}
+    for d in sample_dims:
+        dtype = dtype_map.get(d, "f4") 
+        nc.createVariable(d, dtype, (d,))[:] = sample[d].values
+
+    chunksizes = (1,) + tuple(sample.sizes[d] for d in sample_dims)
+    var_dims = ("forcing",) + sample_dims
+
+    for v in variables:
+        nc.createVariable(v, "f4", var_dims, chunksizes=chunksizes)
+
+    return nc
+
+def advance_rng(n_draws):
+    """Burn `n_draws` from the current np.random state to stay in sync.
+    Used when resuming: replays the draws that already-written trajectories
+    would have consumed, so subsequent draws match an uninterrupted run.
+    """
+
+    for _ in range(n_draws):
+        np.random.randint(1e9)
+
+def load_picontrol_climatology(esm, variables, annual_mean=False):
+    """Build emulator and return the piControl climatology.
+
+    Coordinates are cast to float32 for consistent dtype across all scenarios.
+    """
+    print("Building emulator and loading piControl climatology...")
+    emulator = climemu.build_emulator(name=esm, variables=variables)
+
+    if annual_mean:
+        piControl_climatology = emulator._load_climatology().mean("month")
+    else:
+        piControl_climatology = emulator._load_climatology()
+
+    piControl_climatology = piControl_climatology.assign_coords(
+        lat=piControl_climatology.lat.astype("float32"),
+        lon=piControl_climatology.lon.astype("float32"),
+    )
+    print(f"  piControl climatology dims: {dict(piControl_climatology.sizes)}")
+    return piControl_climatology

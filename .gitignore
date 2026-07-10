@@ -208,7 +208,7 @@ wandb/
 .DS_Store
 
 # Additional
-climemu_env/
+MITEarthSampler/
 committee_figs/
 data/
 Figures/
