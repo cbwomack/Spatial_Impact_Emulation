@@ -16,15 +16,9 @@ import cartopy.feature as cfeature
 from cartopy.util import add_cyclic_point
 import matplotlib.gridspec as gridspec
 
+from tqdm import tqdm
+
 import climemu
-## Setup plots
-#plt.rcParams['figure.figsize'] = [12, 4]
-#plt.rcParams.update({'font.size': 16})
-#plt.rcParams.update({
-#  "text.usetex": True,
-#  "font.family": "sans-serif",
-#  "font.sans-serif": ["Helvetica Light"],
-#})
 
 def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year_half, model='MPI-ESM1-2-LR'):
 
@@ -580,3 +574,123 @@ def load_picontrol_climatology(esm, variables, annual_mean=False):
     )
     print(f"  piControl climatology dims: {dict(piControl_climatology.sizes)}")
     return piControl_climatology
+
+def get_global_annual_anomaly(ds, variable, emulator):
+    """
+    Calculates the global, annual, ensemble mean ANOMALY relative 
+    to the emulator's climatology.
+    """
+    # 1. Get Climatology for the variable
+    clim = emulator.climatology[variable]
+    
+    # --- Unit Check (Critical for 'tas') ---
+    # If ds is in Celsius (mean < 100) and clim is in Kelvin (mean > 200),
+    # convert clim to Celsius to match.
+    if variable == 'tas' and ds[variable].mean() < 100 and clim.mean() > 200:
+        clim = clim - 273.15
+
+    # 2. Calculate Anomaly Field
+    # .groupby("time.month") aligns the specific months (1-12) 
+    # of the dataset with the 'month' coordinate of the climatology
+    anom_field = ds[variable].groupby("time.month") - clim
+    
+    # 3. Create Spatial Weights (Cosine Latitude)
+    weights = np.cos(np.deg2rad(ds.lat))
+    weights.name = "weights"
+    
+    # 4. Weighted Global Mean
+    global_anom = anom_field.weighted(weights).mean(dim=["lat", "lon"])
+    
+    # 5. Average over Ensemble Members & Resample to Annual
+    annual_anom = global_anom.mean(dim="member").resample(time="YS").mean()
+    
+    return annual_anom.values
+
+def generate_emulated_data(
+    emulator,
+    gmst_dict: dict,
+    esm_name: str,
+    scenario: str,
+    output_dir: str,
+    output_file: str,
+    target_years: list,
+    target_forcing: list,
+    target_months: list,
+    variables: list = ["tas", "pr", "hurs", "sfcWind"],
+    seed: int = 42
+) -> None:
+    """
+    Generates emulated climate trajectories and appends them to a netCDF file.
+    No data is returned; all output is saved directly to disk.
+    """
+    n_years = len(target_years)
+    n_members = len(target_forcing)
+    n_months = len(target_months)
+
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, output_file)
+
+    # Resume: check how many trajectories are already written
+    done = 0
+    if os.path.exists(output_path):
+        with xr.open_dataset(output_path) as ds:
+            done = ds.sizes.get("forcing", 0)
+        print(f"Resuming from trajectory {done + 1} ({done}/{n_members} already written)")
+
+    # Set the RNG and advance past already-written trajectories
+    np.random.seed(seed)
+    advance_rng(done * n_years * 12)
+
+    # Initialize variable to hold the netCDF4 file handle
+    nc = None
+
+    with tqdm(total=n_years * n_members * n_months, initial=done * n_years * n_months) as pbar:
+        # Loop over target forcings
+        for f in range(done, n_members):
+            force = target_forcing[f]
+            samples_forcing = []
+
+            # Loop over target years
+            for t in range(n_years):
+                yr = target_years[t]
+                gmst = gmst_dict[force][yr]
+
+                samples_year = []
+
+                # Loop over target months, emulating
+                for m in target_months:
+                    pbar.set_description(f"{esm_name} | {scenario} | f = {force} | {m:02d}/{yr} | ΔΤ={gmst:.2f}")
+                    
+                    # Renamed variable to avoid shadowing the 'seed' parameter
+                    current_seed = np.random.randint(1e9) 
+                    
+                    samples_month = emulator(gmst=gmst, month=m, seed=current_seed, xarray=True)
+                    samples_month = samples_month.reset_coords(drop=True) # Ensure assignment
+                    samples_year.append(samples_month)
+                    _ = pbar.update(1)
+
+                # Combine months
+                samples_year_ds = xr.concat(samples_year, dim=pd.Index(target_months, name="month"))
+                samples_forcing.append(samples_year_ds)
+
+            # Concatenate across years -> dims (year, month, member, lat, lon)
+            samples_forcing_ds = xr.concat(samples_forcing, dim=pd.Index(target_years, name="year"))
+            samples_forcing_ds = samples_forcing_ds.transpose("year", "month", "member", "lat", "lon")
+
+            # Append this trajectory to the netCDF4 file
+            if nc is None:
+                nc = open_appendable_nc(output_path, samples_forcing_ds, variables)
+            
+            idx = nc.dimensions["forcing"].size
+            nc.variables["forcing"][idx] = force
+            for v in variables:
+                nc.variables[v][idx, ...] = samples_forcing_ds[v].values
+            nc.sync()
+            
+            # Explicitly delete the dataset to free memory
+            del samples_forcing_ds 
+            print(f"\n Forcing {force} written to {output_path}")
+
+    if nc is not None:
+      nc.close()
