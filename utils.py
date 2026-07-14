@@ -694,3 +694,72 @@ def generate_emulated_data(
 
     if nc is not None:
       nc.close()
+
+###
+
+def process_benchmark_data(emulator_path, baseline_path):
+    """
+    Loads raw data, applies patches (units/NaNs), computes metrics,
+    and returns two lightweight datasets ready for plotting.
+    
+    Returns:
+    --------
+    ds_metrics_new : xr.Dataset
+        Contains {var}_mean, {var}_std, {var}_p95 for the new emulator.
+    ds_metrics_base : xr.Dataset
+        Contains {var}_mean, {var}_std, {var}_p95 for the baseline.
+    """
+    vars_to_process = ['tas', 'hurs', 'pr', 'sfcWind']
+    
+    # Initialize output containers
+    ds_metrics_new = xr.Dataset()
+    ds_metrics_base = xr.Dataset()
+    # Load full dataset once
+    ds_new_raw = xr.open_dataset(emulator_path, chunks={})
+
+    for var in vars_to_process:
+        print(f"  > Processing variable: {var}...")
+        
+        # --- 1. Load Baseline ---
+        base_file = f"{baseline_path}_{var}.nc"
+        try:
+            ds_base_raw = xr.open_dataset(base_file, chunks={})
+            var_data = ds_base_raw[var].load()
+            ds_base_raw[var] = var_data.ffill(dim='lon').bfill(dim='lon')
+            
+        except FileNotFoundError:
+            print(f"ERROR: Could not find {base_file}")
+            continue
+
+        # --- 2. Unit Homogenization ---
+        # A. Temperature: Baseline (K) -> C
+        if var == 'tas':
+            # Baseline
+            ds_base_raw = ds_base_raw.copy()
+            ds_base_raw[var] = ds_base_raw[var] - 273.15
+            # New Emulator
+            if ds_new_raw[var].mean() > 200:
+                ds_new_raw[var] = ds_new_raw[var] - 273.15
+
+        # B. Precip: kg m-2 s-1 -> mm/day
+        if var == 'pr':
+            # Check Baseline
+            if ds_base_raw[var].mean() < 0.1:
+                ds_base_raw[var] = ds_base_raw[var] * 86400
+            # Check New Emulator
+            if ds_new_raw[var].mean() < 0.1:
+                ds_new_raw[var] = ds_new_raw[var] * 86400
+
+        # --- 3. Compute Metrics (The Expensive Part) ---
+        
+        # New Emulator
+        ds_metrics_new[f"{var}_mean"] = ds_new_raw[var].mean(dim=['time', 'member']).compute()
+        ds_metrics_new[f"{var}_std"]  = ds_new_raw[var].std(dim='time').mean(dim='member').compute()
+        ds_metrics_new[f"{var}_p95"]  = ds_new_raw[var].quantile(0.95, dim=['time', 'member']).compute()
+        
+        # Baseline
+        ds_metrics_base[f"{var}_mean"] = ds_base_raw[var].mean(dim=['time', 'member']).compute()
+        ds_metrics_base[f"{var}_std"]  = ds_base_raw[var].std(dim='time').mean(dim='member').compute()
+        ds_metrics_base[f"{var}_p95"]  = ds_base_raw[var].quantile(0.95, dim=['time', 'member']).compute()
+
+    return ds_metrics_new, ds_metrics_base
