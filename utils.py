@@ -94,7 +94,7 @@ def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year_half, model='MPI-ESM1-2-LR'
     
     return f
 
-def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_name=None):
+def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_path=None):
     """
     Loads emissions data, selects n_members, and interpolates to annual steps.
     Returns a DataFrame with Years as the index and Ensemble Members as columns.
@@ -130,13 +130,24 @@ def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None
     df_annual = df.reindex(range(EPPA_start_year, 2101)).interpolate(method='linear')
 
     if save:
-        save_path = f'data/EPPA_processed/{save_name}'
+        save_path = f'data/EPPA/processed/{save_path}'
         if not is_csv:
             save_path += f'_{sheet_name}'
         with open(save_path + '.pkl', "wb") as f:
             pickle.dump(df_annual, f)
 
     return df_annual/1000
+
+def EPPA_to_FaIR(EPPA_sheets, EPPA_path, EPPA_start_year, EPPA_start_year_half, is_csv, save=False, save_path=None):
+
+    f_emis_dict, f_temp_dict = {}, {}
+    for sheet_name in EPPA_sheets:
+        EPPA_df = load_EPPA_emissions(EPPA_path, EPPA_start_year, is_csv, sheet_name, save=save, save_path=save_path)
+        f = run_fair_co2_equiv(EPPA_df, EPPA_start_year_half)
+        f_emis_dict[sheet_name] = np.squeeze(f.emissions.loc[dict(specie='CO2 FFI')].values)
+        f_temp_dict[sheet_name] = np.squeeze(f.temperature.loc[dict(layer=0)].values)
+
+    return f, f_emis_dict, f_temp_dict
 
 def add_wet_bulb(ds):
     """

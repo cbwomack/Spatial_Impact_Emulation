@@ -1,4 +1,5 @@
 # Imports
+import numpy as np
 import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 from cartopy.util import add_cyclic_point
@@ -132,6 +133,49 @@ def plot_benchmark_metrics(ds_new, ds_base, save=False, save_path=None):
         axes[row_base, 0].text(-0.05, 0.5, f"IGSM Pattern Scaling", va='center', ha='right', fontsize=12, transform=axes[row_base, 0].transAxes, fontweight='bold', rotation=90)
         axes[row_base, 0].text(-0.125, -0.17, f"{var_names[i]}", va='center', ha='right', fontsize=12, transform=axes[row_base, 0].transAxes, fontweight='bold', rotation=90)
         axes[row_new, 0].text(-0.05, 0.5, f"Generative Emulator", va='center', ha='right', fontsize=12, transform=axes[row_new, 0].transAxes, fontweight='bold', rotation=90)
+
+    if save:
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+
+def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, save=False, save_path=None):
+    """
+    Create plots of emissions (EPPA) and temperatures (FaIR)
+    for a set of scenarios.
+    """
+    colors = [cm.osloS, cm.lajollaS]
+    fig, axes = plt.subplots(1, 2, figsize=(12,4), constrained_layout=True)
+    for j in range(2):
+        if j == 0:
+            to_plot = f_emis_dict.copy()
+            idx = 1
+        else:
+            to_plot = f_temp_dict.copy()
+            idx = 0
+
+        for i, sheet_name in enumerate(EPPA_sheets):
+            if sheet_name == 'Ref':
+                c = 'k'
+            else:
+                cmap = colors[(i - 1)]
+                c = cmap(i + 2)
+
+            f_ensemble = to_plot[sheet_name]
+            med = np.median(f_ensemble, axis=1)
+            lower = np.percentile(f_ensemble, 2.5, axis=1)
+            upper = np.percentile(f_ensemble, 97.5, axis=1)
+
+            axes[j].fill_between(f.timebounds[idx:], lower, upper, color=c, alpha=0.5)
+            axes[j].plot(f.timebounds[idx:], med, c=c, label=sheet_name)
+
+        axes[j].grid(linestyle='--', alpha=0.3, zorder=0)
+        axes[j].set_xlim([2021, 2100])
+        axes[j].set_xlabel('Year', fontsize=14)
+        if j == 0:
+            axes[j].set_ylabel(r'Emissions [Gt CO$_{2,\text{equiv}}$]', fontsize=14)
+            axes[j].legend(fontsize=12, loc='upper left')
+        else:
+            axes[j].set_ylim([1, 4])
+            axes[j].set_ylabel(r'Temperature anomaly [$^\circ$C]', fontsize=14)
 
     if save:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
