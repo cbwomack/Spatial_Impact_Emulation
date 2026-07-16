@@ -15,6 +15,7 @@ import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 from cartopy.util import add_cyclic_point
 import matplotlib.gridspec as gridspec
+import regionmask
 
 from tqdm import tqdm
 
@@ -246,43 +247,24 @@ def add_fosberg_index(ds):
     
     return ds
 
-def fdr_threshold(p_values, q):
+def fdr_threshold(p_values, q=0.05):
     """
-    Compute the False Discovery Rate (FDR) significance threshold using the Benjamini-Hochberg procedure.
-
-    Parameters:
-    -----------
-    q : float
-        The desired false discovery rate (FDR) threshold (e.g., 0.05 for 5% FDR control).
+    Benjamini-Hochberg procedure to control the False Discovery Rate.
+    Returns the p-value threshold (alpha).
+    """
+    p_flat = p_values.flatten()
+    p_flat = p_flat[~np.isnan(p_flat)] # Ignore NaNs (e.g., oceans if using a land mask)
+    p_sorted = np.sort(p_flat)
     
-    p_values : np.ndarray
-        A NumPy array containing the p-values from multiple hypothesis tests.
-
-    Returns:
-    --------
-    α : float
-        The FDR-adjusted significance threshold. This is the largest p-value that satisfies the
-        Benjamini-Hochberg condition. Hypotheses with p-values ≤ α are considered significant.
-    """
-
-    # Flatten p-values to a 1D array
-    p_values = p_values.flatten()
-
-    # Sort p-values in ascending order
-    p_values.sort()
-
-    # Number of hypotheses (tests)
-    n = len(p_values)
-
-    # Add a zero at the start of the sorted p-values for indexing convenience
-    p_values = np.concatenate([[0], p_values])
-
-    # Compute Benjamini-Hochberg rejection criteria
-    rejects = p_values <= q * np.arange(0, n + 1) / n
-
-    # Find the last p-value that satisfies the condition and use it as α
-    alpha = p_values[rejects][-1]
-    return alpha
+    m = len(p_sorted)
+    if m == 0: return 0.0
+    
+    thresholds = (np.arange(1, m + 1) / m) * q
+    below_threshold = p_sorted <= thresholds
+    
+    if not np.any(below_threshold): 
+        return 0.0
+    return p_sorted[below_threshold][-1]
 
 def compare_warming_levels(emulator, gmst_1, gmst_2, month, n_samples=50, fdr_q=0.05):
     """
@@ -705,6 +687,129 @@ def generate_emulated_data(
 
     if nc is not None:
       nc.close()
+
+def generate_scenario_ensembles(emulator, scenario, gmst, month, output_dir, output_file, n_samples=50):
+    """
+    Generates emulator samples for a dictionary of target GMSTs.
+    
+    Parameters:
+    -----------
+    emulator : object
+        Instantiated climemu emulator.
+    scenario : str
+        Scenario name
+    month : int
+        Target month.
+    n_samples : int
+        Number of ensemble members.
+        
+    Returns:
+    --------
+    dict of xr.Dataset
+        Dictionary containing the generated xarray dataset for each scenario.
+    """
+
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, output_file)
+
+    if os.path.exists(output_path):
+        print(f"[{scenario}] Data already exists for month {month}. Loading from {output_path}...")
+        return xr.open_dataset(output_path)
+    
+    emulator.compile(n_samples=n_samples)
+    print(f"Generating {n_samples} samples for '{scenario}' (GMST={gmst:.2f})...")
+    ds = emulator(gmst, month, xarray=True)
+
+    ds.to_netcdf(output_path)
+
+    return ds
+
+def compare_warming_levels_regional(ds_1, ds_2, gmst_1, gmst_2, month, fdr_q=0.05):
+    """
+    Compare two warming levels for all variables using a t-test and FDR control,
+    aggregated at the IPCC AR6 regional level using area-weighted means.
+    """
+    # 1. Define the IPCC AR6 Land Regions mask
+    print("Applying IPCC AR6 regional mask...")
+    ar6_regions = regionmask.defined_regions.ar6.land
+    mask = ar6_regions.mask(ds_1.lon, ds_1.lat)
+    
+    variables = [v for v in ds_1.data_vars if 'member' in ds_1[v].dims]
+    print(f"Analyzing variables at regional level: {variables}")
+
+    # 2. Extract valid region indices from the grid (ignoring NaNs/Ocean)
+    unique_vals = np.unique(mask)
+    valid_regions = unique_vals[~np.isnan(unique_vals)].astype(int)
+    
+    # 3. Calculate spatial weights (cosine of latitude)
+    weights = np.cos(np.deg2rad(ds_1.lat))
+
+    # Helper function to area-weight and aggregate safely via loops
+    def aggregate_regions(ds):
+        reg_datasets = []
+        for reg_idx in valid_regions:
+            # Filter to region, apply weights, and average over space
+            ds_reg = ds.where(mask == reg_idx).weighted(weights).mean(dim=['lat', 'lon'])
+            # Expand to create a 'region' dimension for downstream concatenation
+            ds_reg = ds_reg.expand_dims(region=[reg_idx])
+            reg_datasets.append(ds_reg)
+        return xr.concat(reg_datasets, dim='region').transpose('member', 'region')
+
+    print("  > Area-weighting and aggregating Scenario 1...")
+    ds_1_reg = aggregate_regions(ds_1)
+    
+    print("  > Area-weighting and aggregating Scenario 2...")
+    ds_2_reg = aggregate_regions(ds_2)
+
+    data_vars_dict = {}
+
+    # 4. Loop through variables and compute statistics
+    for var_name in variables:
+        print(f"  > Processing stats for {var_name}...")
+        
+        vals_1 = ds_1_reg[var_name].values
+        vals_2 = ds_2_reg[var_name].values
+
+        # A. Compute Welch's t-test along the 'member' axis (axis=0)
+        t_stat, p_values = stats.ttest_ind(vals_2, vals_1, axis=0, equal_var=False)
+        
+        # B. Calculate Mean Difference (Signal: ds_2 - ds_1)
+        mean_diff = np.mean(vals_2, axis=0) - np.mean(vals_1, axis=0)
+
+        # C. Apply FDR Correction
+        fdr_alpha = fdr_threshold(p_values, fdr_q)
+        print(f"    FDR Threshold for {var_name}: {fdr_alpha:.6e}")
+
+        # D. Create Significance Mask
+        sig_mask = np.where(np.isnan(p_values), False, p_values <= fdr_alpha)
+
+        # E. Store results
+        data_vars_dict[f"{var_name}_diff"] = (("region",), mean_diff)
+        data_vars_dict[f"{var_name}_p_value"] = (("region",), p_values)
+        data_vars_dict[f"{var_name}_significant"] = (("region",), sig_mask.astype(int))
+        data_vars_dict[f"{var_name}_fdr_threshold"] = ((), fdr_alpha)
+
+    # 5. Attach human-readable region abbreviations for easier downstream plotting
+    region_ids = ds_1_reg.region.values
+    region_abbrevs = [ar6_regions[int(r)].abbrev for r in region_ids]
+    region_names = [ar6_regions[int(r)].name for r in region_ids]
+
+    ds_stats = xr.Dataset(
+        data_vars=data_vars_dict,
+        coords={
+            "region": region_ids,
+            "region_abbrev": ("region", region_abbrevs),
+            "region_name": ("region", region_names)
+        },
+        attrs={
+            "description": f"IPCC AR6 Regional comparison: GMST {gmst_1} vs {gmst_2}",
+            "month": month,
+            "fdr_q": fdr_q
+        }
+    )
+
+    return ds_stats
 
 ###
 

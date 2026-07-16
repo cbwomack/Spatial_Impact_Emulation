@@ -1,10 +1,17 @@
 # Imports
 import numpy as np
 import matplotlib.pyplot as plt
-import cartopy.crs as ccrs
-from cartopy.util import add_cyclic_point
+import matplotlib.gridspec as gridspec
 from cmcrameri import cm
 import cmocean
+
+import regionmask
+import xarray as xr
+import matplotlib.pyplot as plt
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from cartopy.util import add_cyclic_point
 
 
 def plot_benchmark_metrics(ds_new, ds_base, save=False, save_path=None):
@@ -177,5 +184,186 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, save=False
             axes[j].set_ylim([1, 4])
             axes[j].set_ylabel(r'Temperature anomaly [$^\circ$C]', fontsize=14)
 
+    if save:
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+
+def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None):
+    """
+    Plot a single variable's difference with significance hatching,
+    and append the area-weighted percentage of significant change.
+    """
+    
+    # --- Smart Variable Detection ---
+    if variable not in ds:
+        if f"{variable}_diff" in ds:
+            plot_var = f"{variable}_diff"
+            sig_var = f"{variable}_significant"
+        else:
+            raise KeyError(f"Variable '{variable}' or '{variable}_diff' not found in dataset.")
+    else:
+        plot_var = variable
+        base_name = variable.replace('_diff', '')
+        sig_var = f"{base_name}_significant"
+    
+    if cmap is None:
+        if 'tas' in plot_var: cmap = 'RdBu_r'   
+        elif 'pr' in plot_var: cmap = 'BrBG'    
+        elif 'hurs' in plot_var: cmap = 'BrBG'
+        else: cmap = 'viridis'
+
+    # =================================================================
+    # NEW: Map 1D Regional Data back to a 2D Grid
+    # =================================================================
+    # Create a standard 1x1 degree grid
+    grid_lon = np.arange(-179.5, 180, 1)
+    grid_lat = np.arange(-89.5, 90, 1)
+    
+    # Generate the AR6 mask for this standard grid
+    ar6_mask = regionmask.defined_regions.ar6.land.mask(grid_lon, grid_lat).values
+    
+    # Initialize empty 2D arrays with NaNs (oceans will remain NaN)
+    data_2d = np.full(ar6_mask.shape, np.nan)
+    sig_2d = np.full(ar6_mask.shape, np.nan)
+    
+    # Fill the polygons with the regional values
+    for r_idx in ds['region'].values:
+        val = ds[plot_var].sel(region=r_idx).item()
+        sig = ds[sig_var].sel(region=r_idx).item()
+        data_2d[ar6_mask == r_idx] = val
+        sig_2d[ar6_mask == r_idx] = sig
+        
+    # Convert back to xarray so your original code works seamlessly
+    data = xr.DataArray(data_2d, coords=[grid_lat, grid_lon], dims=['lat', 'lon'])
+    sig_da = xr.DataArray(sig_2d, coords=[grid_lat, grid_lon], dims=['lat', 'lon'])
+    
+    # Reassign variables to match your original variable names
+    mask = sig_2d
+    lat = data['lat']
+    lon = data['lon']
+    # =================================================================
+
+    # --- Calculate Area-Weighted Significance ---
+    weights = np.cos(np.deg2rad(lat))
+    
+    weights_2d = weights.broadcast_like(sig_da)
+    total_area = weights_2d.where(sig_da.notnull()).sum()
+    sig_area = weights_2d.where(sig_da == 1).sum()
+    pct_sig = (sig_area / total_area).item() * 100
+
+    data_cyc, lon_cyc = add_cyclic_point(data, coord=lon)
+    mask_cyc, _ = add_cyclic_point(mask, coord=lon)
+
+    # --- Setup Plot ---
+    if ax is None:
+        fig = plt.figure(figsize=(10, 5))
+        ax = plt.axes(projection=ccrs.Robinson())
+    
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.8)
+
+    ax.add_geometries(
+        regionmask.defined_regions.ar6.land.polygons,
+        crs=ccrs.PlateCarree(),
+        facecolor='none',
+        edgecolor='black',
+        linewidth=0.8,
+        alpha=0.6
+    )
+
+    # --- Plot Data ---
+    if vmax is None:
+        vmax = np.max(np.abs(data.values[~np.isnan(data.values)])) # Added simple NaN safeguard
+        if vmax == 0 or np.isnan(vmax): vmax = 0.1 
+    if vmin is None:
+        vmin = -vmax
+    if vmax == 0: vmax = 0.1 
+    
+    im = ax.pcolormesh(lon_cyc, lat, data_cyc, transform=ccrs.PlateCarree(),
+                       cmap=cmap, vmin=-vmax, vmax=vmax, shading='auto')
+
+    # --- Overlay Significance ---
+    ax.contourf(lon_cyc, lat, mask_cyc, levels=[0.5, 1.5], transform=ccrs.PlateCarree(),
+                colors='none', hatches=['...'])
+
+    # --- Add Significance Text ---
+    ax.text(0.5, -0.10, f"Sig. area: {pct_sig:.2f}%", 
+            transform=ax.transAxes, ha='center', va='top', fontsize=11)
+    
+    return im
+
+def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path=None):
+    """
+    Plots a 4-variable x 4-column grid.
+    Columns: [Jan Comp A] [Jan Comp B]  |spacer|  [Jul Comp A] [Jul Comp B]
+    """
+    
+    variables = [
+        ('tas', 'Temperature', cm.vik),
+        ('pr', 'Precipitation', cm.broc_r),
+        ('hurs', 'Relative Humidity', cm.bam),
+        ('sfcWind', 'Wind Speed', cm.cork)
+    ]
+
+    var_titles = {
+        'tas': '[°C]', 'hurs': '[%]', 
+        'pr': '[mm/day]', 'sfcWind': '[m/s]'
+    }
+    
+    col_labels = [
+        "Jan: Ref vs. 1.5°C", 
+        "Jan: 2.0°C vs. 1.5°C", 
+        "", 
+        "Jul: Ref vs. 1.5°C", 
+        "Jul: 2.0°C vs. 1.5°C"
+        ]
+
+    fig = plt.figure(figsize=(20, 10)) 
+    
+    # Increased hspace from 0.05 to 0.20 to make room for the significance text
+    gs = gridspec.GridSpec(4, 5, figure=fig, 
+                           width_ratios=[1, 1, 0.1, 1, 1],
+                           wspace=0.05, 
+                           hspace=0.20)  
+
+    for row_idx, (var_code, var_name, cmap) in enumerate(variables):
+        
+        datasets = [ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B]
+        grid_cols = [0, 1, 3, 4] 
+        
+        all_values = []
+        for ds in datasets:
+            v_name = var_code if var_code in ds else f"{var_code}_diff"
+            all_values.append(np.max(np.abs(ds[v_name].values)))
+        
+        row_vmax = max(all_values)
+        if row_vmax == 0: row_vmax = 0.1
+
+        ims = [] 
+        for i, (ds, col_idx) in enumerate(zip(datasets, grid_cols)):
+            ax = fig.add_subplot(gs[row_idx, col_idx], projection=ccrs.Robinson())
+            
+            im = plot_significance_map(
+                ds, 
+                variable=var_code, 
+                ax=ax, 
+                cmap=cmap,
+                vmin=-row_vmax, 
+                vmax=row_vmax,
+                title=None 
+            )
+            ims.append(im)
+            
+            if row_idx == 0:
+                ax.set_title(col_labels[col_idx], fontsize=14, pad=15, fontweight='bold')
+
+            if col_idx == 0:
+                ax.text(-0.07, 0.55, var_name, va='center', ha='right', 
+                        rotation='vertical', transform=ax.transAxes, 
+                        fontsize=12, fontweight='bold')
+
+        cbar = fig.colorbar(ims[-1], ax=[fig.axes[i] for i in range(len(fig.axes)-4, len(fig.axes))], 
+                            orientation='vertical', pad=0.02, shrink=0.8, aspect=20)
+        
+        cbar.ax.set_ylabel(var_titles[var_code], fontsize=10)
+    
     if save:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
