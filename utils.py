@@ -688,7 +688,7 @@ def generate_emulated_data(
     if nc is not None:
       nc.close()
 
-def generate_scenario_ensembles(emulator, scenario, gmst, month, output_dir, output_file, n_samples=50):
+def generate_scenario_ensembles(emulator, scenario, gmst, months, output_dir, output_file, n_samples=50, add_climatology=False):
     """
     Generates emulator samples for a dictionary of target GMSTs.
     
@@ -698,10 +698,12 @@ def generate_scenario_ensembles(emulator, scenario, gmst, month, output_dir, out
         Instantiated climemu emulator.
     scenario : str
         Scenario name
-    month : int
-        Target month.
+    months : int or list of ints
+        Target month (e.g., 1) or list of months for a season (e.g., [12, 1, 2])
     n_samples : int
         Number of ensemble members.
+    add_climatology : bool
+        If True, adds the emulator's base climatology to the generated anomalies.
         
     Returns:
     --------
@@ -714,16 +716,72 @@ def generate_scenario_ensembles(emulator, scenario, gmst, month, output_dir, out
     output_path = os.path.join(output_dir, output_file)
 
     if os.path.exists(output_path):
-        print(f"[{scenario}] Data already exists for month {month}. Loading from {output_path}...")
+        print(f"[{scenario}] Data already exists for requested months. Loading from {output_path}...")
         return xr.open_dataset(output_path)
+
+    months_list = [months] if isinstance(months, int) else months
     
     emulator.compile(n_samples=n_samples)
-    print(f"Generating {n_samples} samples for '{scenario}' (GMST={gmst:.2f})...")
-    ds = emulator(gmst, month, xarray=True)
+    print(f"[{scenario}] Generating {n_samples} samples (GMST={gmst:.2f}) for months {months_list}...")
+
+    monthly_runs = []
+    for m in months_list:
+        ds_m = emulator(gmst, m, xarray=True)
+        monthly_runs.append(ds_m)
+
+    if len(monthly_runs) > 1:
+        ds = xr.concat(monthly_runs, dim='month')
+    else:
+        ds = monthly_runs[0]
+
+    if add_climatology:
+        print(f"[{scenario}] Adding climatology...")
+        clim_ds = emulator.climatology
+        
+        if 'month' in clim_ds.coords:
+            clim_months = clim_ds.sel(month=months_list)
+        else:
+            clim_months = clim_ds
+            
+        # Add climatology to anomalies
+        ds = ds + clim_months
+        
+        # Convert temperature from Kelvin to Celsius
+        if 'tas' in ds:
+            ds['tas'] = ds['tas'] - 273.15
+            ds['tas'].attrs['units'] = 'degC'
 
     ds.to_netcdf(output_path)
 
     return ds
+
+def compute_and_save_stats(ds_1, ds_2, gmst_1, gmst_2, month, output_dir, output_file, fdr_q=0.05):
+    """
+    Computes regional statistics or loads them if they already exist on disk.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, output_file)
+    
+    # 1. Check if the file already exists
+    if os.path.exists(output_path):
+        print(f"Stats already exist. Loading from {output_file}...")
+        return xr.open_dataset(output_path)
+        
+    # 2. If it doesn't exist, run the computation
+    print(f"Computing regional statistics for {output_file}...")
+    ds_stats = compare_warming_levels_regional(
+        ds_1=ds_1, 
+        ds_2=ds_2, 
+        gmst_1=gmst_1, 
+        gmst_2=gmst_2, 
+        month=month, 
+        fdr_q=fdr_q
+    )
+    
+    # 3. Save to disk for future runs
+    ds_stats.to_netcdf(output_path)
+    
+    return ds_stats
 
 def compare_warming_levels_regional(ds_1, ds_2, gmst_1, gmst_2, month, fdr_q=0.05):
     """
@@ -879,3 +937,25 @@ def process_benchmark_data(emulator_path, baseline_path):
         ds_metrics_base[f"{var}_p95"]  = ds_base_raw[var].quantile(0.95, dim=['time', 'member']).compute()
 
     return ds_metrics_new, ds_metrics_base
+
+def load_seasonal_data(target_scenarios):
+    scenario_datasets = []
+
+    for scenario in target_scenarios:
+        season_datasets = []
+        processed_dir = f"data/emulated/processed/scenario/EPPA_{scenario}"
+        
+        for season in ["JJA", "DJF"]:
+            output_path = os.path.join(processed_dir, f"absolute_{season}_2100.nc")
+            ds_season = xr.open_dataset(output_path)
+            ds_season = ds_season.expand_dims(season=[season])
+            season_datasets.append(ds_season)
+            
+        ds_combined_seasons = xr.concat(season_datasets, dim="season", join="outer")
+        
+        ds_combined_seasons = ds_combined_seasons.expand_dims(scenario=[scenario])
+        scenario_datasets.append(ds_combined_seasons)
+
+    ds_seasonal = xr.concat(scenario_datasets, dim="scenario")
+
+    return ds_seasonal

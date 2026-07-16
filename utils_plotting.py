@@ -2,6 +2,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
 from cmcrameri import cm
 import cmocean
 
@@ -367,3 +368,169 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path
     
     if save:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
+
+def plot_regional_histograms(ds, save=False, save_path=None):
+    """
+    Plots a 1/5 width map on the left highlighting an IPCC AR6 region, 
+    and a 4/5 width histogram on the right showing the temperature distribution.
+    Expects ds with dimensions: scenario, season, member, lat, lon.
+    """
+    
+    regions_to_plot = ["NWN", "WCE", "SAH", "SEA"]
+    ar6_land = regionmask.defined_regions.ar6.land
+    
+    mask_2d = ar6_land.mask(ds.lon, ds.lat)
+    weights = np.cos(np.deg2rad(ds.lat))
+    
+    box_colors = ['#E06666', '#6AA84F', '#F6B26B', '#8E7CC3']
+    
+    blue_style = { # Winter
+        'Ref':   {'fill': '#08519c', 'edge': '#08306b'},
+        '2.0C':  {'fill': '#6baed6', 'edge': '#4292c6'},
+        '1.5C':  {'fill': '#c6dbef', 'edge': '#9ecae1'}
+    }
+    red_style = { # Summer
+        'Ref':   {'fill': '#a50f15', 'edge': '#67000d'},
+        '2.0C':  {'fill': '#fb6a4a', 'edge': '#ef3b2c'},
+        '1.5C':  {'fill': '#fcbba1', 'edge': '#fc9272'}
+    }
+    
+    fig = plt.figure(figsize=(14, 8))
+    gs = gridspec.GridSpec(4, 2, width_ratios=[1, 4], wspace=0.02)
+    
+    scenario_order = ['Ref', '2.0C', '1.5C']
+    hist_axes = [] 
+
+    # --- Map Window Size (in degrees) ---
+    lon_span = 100  
+    lat_span = 60  
+
+    for row_idx, (reg_abbrev, b_color) in enumerate(zip(regions_to_plot, box_colors)):
+        
+        # Get region index, polygon, and name
+        reg_idx = ar6_land.map_keys(reg_abbrev)
+        reg_poly = ar6_land.polygons[reg_idx]
+        reg_name = ar6_land[reg_idx].name
+        
+        # Get Centroid to center the map
+        centroid_lon = reg_poly.centroid.x
+        centroid_lat = reg_poly.centroid.y
+        is_northern = centroid_lat >= 0
+        
+        # --- Create Axes ---
+        local_proj = ccrs.PlateCarree(central_longitude=centroid_lon)
+        ax_map = fig.add_subplot(gs[row_idx, 0], projection=local_proj)
+        ax_map.set_anchor('E')
+        
+        if row_idx == 0:
+            ax_hist = fig.add_subplot(gs[row_idx, 1])
+        else:
+            ax_hist = fig.add_subplot(gs[row_idx, 1], sharex=hist_axes[0])
+        hist_axes.append(ax_hist)
+        
+        # ==========================================
+        # 1. PLOT ZOOMED MAP (Left Column)
+        # ==========================================
+        ax_map.add_feature(cfeature.LAND, facecolor='lightgray')
+        ax_map.add_feature(cfeature.OCEAN, facecolor='lightblue')
+        ax_map.add_feature(cfeature.COASTLINE, linewidth=0.5)
+        ax_map.add_feature(cfeature.BORDERS, linestyle=':', linewidth=0.5)
+        
+        # Set extent using the centroid and fixed spans
+        ax_map.set_extent([
+            -lon_span / 2, 
+            lon_span / 2, 
+            centroid_lat - lat_span / 2, 
+            centroid_lat + lat_span / 2
+        ], crs=local_proj)
+        
+        # Draw the IPCC Region Polygon
+        ax_map.add_geometries([reg_poly], crs=ccrs.PlateCarree(),
+                              facecolor=b_color, edgecolor='black', 
+                              linewidth=1.5, alpha=0.6, zorder=5)
+                              
+        # Update Title to "{region name} ({region_id})"
+        ax_map.set_title(f"{reg_abbrev}", fontweight='bold', fontsize=11)
+
+        # ==========================================
+        # 2. PLOT HISTOGRAM (Right Column)
+        # ==========================================
+        for s_name in scenario_order:
+            for season in ['DJF', 'JJA']:
+                
+                # Verify data exists in the netCDF block before attempting selection
+                if s_name not in ds.scenario.values or season not in ds.season.values:
+                    continue
+                
+                if season == 'DJF':
+                    season_type = 'Win.' if is_northern else 'Sum.'
+                    colors = blue_style if is_northern else red_style
+                else: 
+                    season_type = 'Sum.' if is_northern else 'Win.'
+                    colors = red_style if is_northern else blue_style
+                
+                try:
+                    # 1. Select the specific scenario and season from the master dataset
+                    ds_slice = ds.sel(scenario=s_name, season=season)
+                    
+                    # 2. Mask out everything except the current AR6 region
+                    region_data = ds_slice['tas'].where(mask_2d == reg_idx)
+                    
+                    # 3. Apply area weights and take the spatial mean
+                    region_mean = region_data.weighted(weights).mean(dim=['lat', 'lon'])
+                    
+                    # 4. Flatten the remaining dimensions (member, and month if it wasn't averaged yet)
+                    local_vals = region_mean.values.flatten()
+                    
+                    # 5. Drop any NaNs
+                    local_vals = local_vals[~np.isnan(local_vals)]
+                    
+                    if len(local_vals) == 0:
+                        continue
+                        
+                except KeyError:
+                    continue
+                
+                style = colors.get(s_name, {'fill':'gray', 'edge':'black'})
+                label = f"{season_type} {s_name}"
+                
+                ax_hist.hist(local_vals, bins=25, density=True, 
+                             color=style['fill'], edgecolor=style['edge'], linewidth=1.2,
+                             label=label, histtype='stepfilled', alpha=0.7)
+                
+                mean_val = np.mean(local_vals)
+                ax_hist.axvline(mean_val, color=style['edge'], linestyle='--', linewidth=1.5, zorder=3)
+
+        ax_hist.set_yticks([]) 
+        ax_hist.spines['top'].set_visible(False)
+        ax_hist.spines['right'].set_visible(False)
+        ax_hist.spines['left'].set_visible(False)
+        ax_hist.grid(axis='x', linestyle=':', alpha=0.4)
+        
+        if row_idx < 3:
+            ax_hist.tick_params(labelbottom=False)
+
+    # --- Legends and Final Adjustments ---
+    h_win_ref = mpatches.Patch(color=blue_style['Ref']['fill'], label='Win. Ref')
+    h_win_20  = mpatches.Patch(color=blue_style['2.0C']['fill'], label='Win. 2.0°C')
+    h_win_15  = mpatches.Patch(color=blue_style['1.5C']['fill'], label='Win. 1.5°C')
+    
+    h_sum_ref = mpatches.Patch(color=red_style['Ref']['fill'], label='Sum. Ref')
+    h_sum_20  = mpatches.Patch(color=red_style['2.0C']['fill'], label='Sum. 2.0°C')
+    h_sum_15  = mpatches.Patch(color=red_style['1.5C']['fill'], label='Sum. 1.5°C')
+    
+    legend_handles = [
+        h_win_ref, h_win_20, h_win_15,
+        h_sum_ref, h_sum_20, h_sum_15
+    ]
+
+    hist_axes[0].legend(handles=legend_handles, loc='upper right', title='Season and Scenario',
+                        bbox_to_anchor=(1, 1.25), ncol=2, fontsize=9, frameon=True, 
+                        columnspacing=1.0, title_fontsize=12, fancybox=True, framealpha=0.8)
+    
+    hist_axes[-1].set_xlabel("Temperature (°C)", fontsize=12)
+    
+    fig.tight_layout() 
+    
+    if save:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
