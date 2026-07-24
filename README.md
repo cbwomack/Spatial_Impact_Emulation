@@ -10,7 +10,7 @@ Start with notebook `0`, which walks through the full EPPA -> FaIR -> MIT Earth 
 
 Notebooks and scripts are organized as:
 0. Test integration of EPPA, FaIR, and the MIT Earth Sampler emulator end-to-end, as described above.
-- `CMIP7`: Generates the FaIR-emulated CMIP7 ScenarioMIP GMST trajectories used in Parts C and D, standing in for the final ScenarioMIP scenarios, which were not yet published at the time of writing. This is copied directly from [Chris Smith's Github](https://github.com/chrisroadmap/cmip7-scenariomip/blob/main/notebooks/scenarios.ipynb).
+- `CMIP7`: Generates the FaIR-emulated CMIP7 ScenarioMIP GMST trajectories used in Parts C and D, standing in for the final ScenarioMIP scenarios, which were not yet published at the time of writing. This is copied directly from a previous version of [Chris Smith's Github](https://github.com/chrisroadmap/cmip7-scenariomip).
 - Part A (`1a` / `2a`): Benchmarks the MIT Earth Sampler against MIT IGSM (MESM) pattern-scaled outputs.
 - Part B (`1b` / `2b`): Emulates a set of EPPA emissions scenarios and computes regional climatological differences between them.
 - Part C (`1c` / `2c`): Emulates and evaluates cumulative and seasonal wet-bulb heat stress under approximate CMIP7 ScenarioMIP scenarios.
