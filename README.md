@@ -23,7 +23,7 @@ Two distinct scenario sets are used across this work:
 
 | Source | Scenarios | Used in |
 |---|---|---|
-| EPPA | `Ref` (business as usual), `1.5C`, `2.0C` (policies consistent with 1.5/2.0°C of warming by 2100) | Part B |
+| EPPA | `Ref` (business as usual), `1.5C`, `2.0C` (policies consistent with 1.5/2.0°C of warming by 2100) | Parts A, B |
 | CMIP7 ScenarioMIP (FaIR-emulated) | `high-extension`, `medium-extension`, `medium-overshoot`, `low`, `verylow`, `verylow-overshoot` | Parts C, D |
 
 ## Environment
