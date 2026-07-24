@@ -27,7 +27,7 @@ Two distinct scenario sets are used across this work:
 | CMIP7 ScenarioMIP (FaIR-emulated) | `high-extension`, `medium-extension`, `medium-overshoot`, `low`, `verylow`, `verylow-overshoot` | Parts C, D |
 
 ## Environment
-This repo was developed against the conda environment specified in `environment.yaml`. Note that emulation requires a GPU (CUDA) to run in a reasonable amount of time. <a href="https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#activating-an-environment">See this tutorial for instructions on loading an environment from a .yml.</a>
+This repo was developed against the conda environment specified in `environment.yaml`. Note that emulation requires a GPU to run in a reasonable amount of time. <a href="https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#activating-an-environment">See this tutorial for instructions on loading an environment from a .yml.</a>
 
 ## Data
 The FaIR and EPPA inputs are included directly in this repository, and are laid out as follows:
