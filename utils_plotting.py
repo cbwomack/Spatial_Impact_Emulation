@@ -1,4 +1,5 @@
 # Imports
+from tkinter.tix import DirSelectBox
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
@@ -15,7 +16,7 @@ import cartopy.feature as cfeature
 from cartopy.util import add_cyclic_point
 
 
-def plot_benchmark_metrics(ds_new, ds_base, save=False, save_path=None):
+def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
     """
     Plots the pre-computed benchmark metrics.
     
@@ -40,12 +41,17 @@ def plot_benchmark_metrics(ds_new, ds_base, save=False, save_path=None):
     for i, var in enumerate(vars_to_plot):
         # 1. Retrieve Data
         try:
-            mean_new = ds_new[f"{var}_mean"]
-            mean_base = ds_base[f"{var}_mean"]
-            std_new  = ds_new[f"{var}_std"]
-            std_base = ds_base[f"{var}_std"]
-            p95_new  = ds_new[f"{var}_p95"]
-            p95_base = ds_base[f"{var}_p95"]
+            def reduce_to_2d(da):
+                extra_dims = [d for d in da.dims if d not in ['lat', 'lon']]
+                return da.mean(dim=extra_dims) if extra_dims else da
+
+            mean_new  = reduce_to_2d(ds_new[f"{var}_mean"])
+            mean_base = reduce_to_2d(ds_base[f"{var}_mean"])
+            std_new   = reduce_to_2d(ds_new[f"{var}_std"])
+            std_base  = reduce_to_2d(ds_base[f"{var}_std"])
+            p95_new   = reduce_to_2d(ds_new[f"{var}_p95"])
+            p95_base  = reduce_to_2d(ds_base[f"{var}_p95"])
+
         except KeyError:
             print(f"Skipping {var} (missing from processed data)")
             continue
@@ -142,16 +148,24 @@ def plot_benchmark_metrics(ds_new, ds_base, save=False, save_path=None):
         axes[row_base, 0].text(-0.125, -0.17, f"{var_names[i]}", va='center', ha='right', fontsize=12, transform=axes[row_base, 0].transAxes, fontweight='bold', rotation=90)
         axes[row_new, 0].text(-0.05, 0.5, f"Generative Emulator", va='center', ha='right', fontsize=12, transform=axes[row_new, 0].transAxes, fontweight='bold', rotation=90)
 
-    if save:
+    if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
-def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, save=False, save_path=None):
+def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=None, save_path=None):
     """
     Create plots of emissions (EPPA) and temperatures (FaIR)
     for a set of scenarios.
     """
+
+    if fig is None:
+        fig = plt.figure(figsize=(12,4))
+
+    gs = fig.add_gridspec(1, 4, width_ratios=[0.03, 1, 1, 0.03], wspace=0.15)
+    axes = [fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 2])]
+    
+    labels = ['(a)', '(b)']
+
     colors = [cm.osloS, cm.lajollaS]
-    fig, axes = plt.subplots(1, 2, figsize=(12,4), constrained_layout=True)
     for j in range(2):
         if j == 0:
             to_plot = f_emis_dict.copy()
@@ -178,6 +192,10 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, save=False
         axes[j].grid(linestyle='--', alpha=0.3, zorder=0)
         axes[j].set_xlim([2021, 2100])
         axes[j].set_xlabel('Year', fontsize=14)
+
+        axes[j].text(-0.075, 1.0, labels[j], transform=axes[j].transAxes, 
+                     fontsize=16, fontweight='bold', va='bottom', ha='right')
+
         if j == 0:
             axes[j].set_ylabel(r'Emissions [Gt CO$_{2,\text{equiv}}$]', fontsize=14)
             axes[j].legend(fontsize=12, loc='upper left')
@@ -185,7 +203,7 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, save=False
             axes[j].set_ylim([1, 4])
             axes[j].set_ylabel(r'Temperature anomaly [$^\circ$C]', fontsize=14)
 
-    if save:
+    if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
 def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None):
@@ -291,7 +309,7 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
     
     return im
 
-def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path=None):
+def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=None, save_path=None):
     """
     Plots a 4-variable x 4-column grid.
     Columns: [Jan Comp A] [Jan Comp B]  |spacer|  [Jul Comp A] [Jul Comp B]
@@ -317,13 +335,15 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path
         "Jul: 2.0°C vs. 1.5°C"
         ]
 
-    fig = plt.figure(figsize=(20, 10)) 
+    if fig is None:
+        fig = plt.figure(figsize=(20, 10))
+
+    fig.text(0, 0.99, '(c)', fontsize=16, fontweight='bold', va='bottom', ha='left')
     
-    # Increased hspace from 0.05 to 0.20 to make room for the significance text
     gs = gridspec.GridSpec(4, 5, figure=fig, 
-                           width_ratios=[1, 1, 0.1, 1, 1],
-                           wspace=0.05, 
-                           hspace=0.20)  
+                           width_ratios=[1, 1, 0.025, 1, 1],
+                           wspace=0.01, 
+                           hspace=0.025) 
 
     for row_idx, (var_code, var_name, cmap) in enumerate(variables):
         
@@ -349,7 +369,6 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path
                 cmap=cmap,
                 vmin=-row_vmax, 
                 vmax=row_vmax,
-                title=None 
             )
             ims.append(im)
             
@@ -366,10 +385,10 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, save=False, save_path
         
         cbar.ax.set_ylabel(var_titles[var_code], fontsize=10)
     
-    if save:
+    if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
-def plot_regional_histograms(ds, save=False, save_path=None):
+def plot_regional_histograms(ds, save_path=None):
     """
     Plots a 1/5 width map on the left highlighting an IPCC AR6 region, 
     and a 4/5 width histogram on the right showing the temperature distribution.
@@ -410,7 +429,6 @@ def plot_regional_histograms(ds, save=False, save_path=None):
         # Get region index, polygon, and name
         reg_idx = ar6_land.map_keys(reg_abbrev)
         reg_poly = ar6_land.polygons[reg_idx]
-        reg_name = ar6_land[reg_idx].name
         
         # Get Centroid to center the map
         centroid_lon = reg_poly.centroid.x
@@ -427,6 +445,10 @@ def plot_regional_histograms(ds, save=False, save_path=None):
         else:
             ax_hist = fig.add_subplot(gs[row_idx, 1], sharex=hist_axes[0])
         hist_axes.append(ax_hist)
+
+        label_letter = chr(97 + row_idx) 
+        ax_hist.text(0.05, 0.95, f'({label_letter})', transform=ax_hist.transAxes, 
+                     fontsize=18, fontweight='bold', va='top', ha='right', color='black')
         
         # ==========================================
         # 1. PLOT ZOOMED MAP (Left Column)
@@ -530,7 +552,250 @@ def plot_regional_histograms(ds, save=False, save_path=None):
     
     hist_axes[-1].set_xlabel("Temperature (°C)", fontsize=12)
     
-    fig.tight_layout() 
-    
-    if save:
+    if save_path:
         fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+def plot_EPPA_regional_emulation(f, f_emis_dict, f_temp_dict, EPPA_sheets, 
+                                 ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, 
+                                 save_path=None):
+    
+    fig = plt.figure(figsize=(16, 14), constrained_layout=True)
+    subfigs = fig.subfigures(nrows=2, ncols=1, height_ratios=[1, 2.5])
+    plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=subfigs[0])
+    plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=subfigs[1])
+    
+    if save_path:
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        
+    plt.show()
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import regionmask
+from scipy.interpolate import interp1d
+# Assuming cm (cmaps) is imported from palettable or similar in your script
+
+def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=None, 
+                                 interp=False, threshold=25, save_path=None,
+                                 legend_labels=None, top_n_regions=15):
+    """
+    Plots a 3-panel figure: 
+    Top Row: [Map A] [Global Time Series]
+    Bottom Row: [Regional Bar Chart spanning both columns]
+    """
+    name_A, name_B = scenarios
+    
+    # --- Extract Data from Master Dataset ---
+    simulation_years = ds.year.values
+    
+    # Extract the final year's cumulative map for both scenarios
+    map_A_raw = ds['cumulative_wbdd'].sel(scenario=name_A).isel(year=-1)
+    map_B_raw = ds['cumulative_wbdd'].sel(scenario=name_B).isel(year=-1)
+    
+    # Extract the global time series
+    ts_raw = {
+        name_A: ds['global_avg_cumulative'].sel(scenario=name_A).values,
+        name_B: ds['global_avg_cumulative'].sel(scenario=name_B).values
+    }
+    
+    # --- Interpolation Logic ---
+    scale_factor = 1.0
+    plot_years = simulation_years
+    ts_data = ts_raw
+    
+    if interp:
+        if target_years is None:
+            raise ValueError("Must provide 'target_years' (e.g., np.arange(2020, 2101)) when interp=True")
+        
+        dt = np.mean(np.diff(simulation_years)) 
+        scale_factor = dt 
+        print(f"Interpolating: Scaling cumulative totals by factor {scale_factor:.2f} (Avg timestep)")
+        
+        plot_years = target_years
+        ts_data = {}
+        gmst_data = {}
+        for name in scenarios:
+            y_sparse = np.array(ts_raw[name])
+            f = interp1d(simulation_years, y_sparse * scale_factor, kind='linear', fill_value='extrapolate')
+            ts_data[name] = f(target_years)
+
+            y_sparse_gmst = np.array(scenarios_gmst[name])
+            f_gmst = interp1d(simulation_years, y_sparse_gmst, kind='linear', fill_value='extrapolate')
+            gmst_data[name] = f_gmst(target_years)
+
+    # --- Plotting Setup ---
+    fig = plt.figure(figsize=(16, 10)) 
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1], hspace=0.3)
+    
+    map_A = map_A_raw * scale_factor
+    vmax = np.nanpercentile(map_A.values.flatten(), 99)
+
+    # --- Colormap Adjustment ---
+    orig_cmap = cm.lipari
+    # 1. Start the main colormap 20% of the way up the spectrum to boost contrast
+    upper_colors = orig_cmap(np.linspace(0.35, 1.0, 256))
+    custom_cmap = mcolors.LinearSegmentedColormap.from_list('contrast_lipari', upper_colors)
+    # 2. Set anything strictly below our vmin to the absolute 0-value color
+    custom_cmap.set_under(orig_cmap(0.0))
+
+    # ==========================================
+    # --- 1. Plot Map A (Top Left) ---
+    # ==========================================
+    ax1 = fig.add_subplot(gs[0, 0], projection=ccrs.Robinson())
+    
+    # Panel Label (a)
+    ax1.text(0.0, 1.05, "(a)", transform=ax1.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
+    
+    im1 = ax1.pcolormesh(map_A.lon, map_A.lat, map_A, transform=ccrs.PlateCarree(),
+                         cmap=custom_cmap, vmin=0.1, vmax=vmax, shading='auto')
+                         
+    ax1.add_feature(cfeature.OCEAN, zorder=2, facecolor='white', edgecolor='k')
+    ax1.coastlines(linewidth=0.5, zorder=3)
+    
+    if legend_labels is not None:
+        ax1.set_title(legend_labels[0], fontsize=14, fontweight='bold')
+    
+    plt.colorbar(im1, ax=ax1, orientation='horizontal', pad=0.05, shrink=0.8, 
+                 label='Cumulative Wet-Bulb Degree-Days (WBDD)', extend='min')
+
+    # ==========================================
+    # --- 2. Plot Time Series (Top Right) ---
+    # ==========================================
+    ax2 = fig.add_subplot(gs[0, 1])
+    
+    # Panel Label (b)
+    ax2.text(0.0, 1.05, "(b)", transform=ax2.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
+    
+    ax2.plot(plot_years, ts_data[name_A], label=name_A, linewidth=2.5, color='#d73027') 
+    ax2.plot(plot_years, ts_data[name_B], label=name_B, linewidth=2.5, color='#4575b4') 
+    ax2.fill_between(plot_years, ts_data[name_A], ts_data[name_B], 
+                     color='gray', alpha=0.2, label='Avoided stress')
+    
+    ax2.set_ylabel(f"Cumulative global avg. annual WBDD > {threshold}°C")
+    ax2.set_xlabel("Year")
+    
+    handles1, labels1 = ax2.get_legend_handles_labels()
+    if legend_labels is not None:
+        labels1 = legend_labels[:2] + ['Avoided stress'] if len(legend_labels) == 2 else legend_labels[:len(handles1)]
+        
+    ax2.grid(linestyle=':', alpha=0.5)
+    ax2.set_xlim([plot_years[0], plot_years[-1]])
+    ax2.set_ylim(bottom=0)
+
+    ax2_twin = ax2.twinx()
+    
+    ax2_twin.plot(plot_years, gmst_data[name_A], label=f"{name_A} (GMST)", linewidth=2.0, linestyle='--', color=cm.actonS(2))
+    ax2_twin.plot(plot_years, gmst_data[name_B], label=f"{name_B} (GMST)", linewidth=2.0, linestyle='--', color=cm.naviaS(4))
+    
+    ax2_twin.set_ylabel("Global Mean Surface Temperature (°C)")
+    ax2_twin.set_ylim([0,4])
+    
+    handles2, labels2 = ax2_twin.get_legend_handles_labels()
+    if legend_labels is not None:
+        labels2 = [f"{legend_labels[0]} (GMST)", f"{legend_labels[1]} (GMST)"]
+    
+    ax2.legend(handles1, labels1, frameon=False, loc='upper left')
+    ax2_twin.legend(handles2, labels2, frameon=False, loc='lower right')
+
+    ax2.spines['top'].set_visible(False)
+    ax2.spines['right'].set_visible(False)
+
+    # ==========================================
+    # --- 3. Extra Subplot (Bottom Row) ---
+    # ==========================================
+    ax3 = fig.add_subplot(gs[1, :])
+    
+    # Panel Label (c)
+    ax3.text(0.0, 1.05, "(c)", transform=ax3.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
+    
+    import warnings
+    
+    map_B = map_B_raw * scale_factor
+    
+    ar6_land = regionmask.defined_regions.ar6.land
+    mask = ar6_land.mask(map_A)
+    
+    weights = np.cos(np.deg2rad(map_A.lat))
+    weights_2d = weights.broadcast_like(map_A)
+    
+    reg_means_A = []
+    reg_means_B = []
+    reg_abbrevs = []
+    
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        
+        for num in ar6_land.numbers:
+            region_mask = (mask == num)
+            
+            if not region_mask.any():
+                continue
+                
+            vals_A = map_A.where(region_mask)
+            mean_A = vals_A.weighted(weights_2d).mean(skipna=True).values
+            
+            vals_B = map_B.where(region_mask)
+            mean_B = vals_B.weighted(weights_2d).mean(skipna=True).values
+            
+            if not np.isnan(mean_A) and not np.isnan(mean_B):
+                reg_means_A.append(float(mean_A))
+                reg_means_B.append(float(mean_B))
+                reg_abbrevs.append(ar6_land[num].abbrev)
+
+    sorted_indices = np.argsort(reg_means_A)[::-1]
+    
+    top_indices = sorted_indices[:top_n_regions]
+    top_A = np.array(reg_means_A)[top_indices]
+    top_B = np.array(reg_means_B)[top_indices]
+    top_abbrevs = np.array(reg_abbrevs)[top_indices]
+
+    x = np.arange(len(top_abbrevs))
+    width = 0.35  
+
+    bars_A = ax3.bar(x - width/2, top_A, width, label=name_A, color='#d73027', edgecolor='k', linewidth=0.5)
+    bars_B = ax3.bar(x + width/2, top_B, width, label=name_B, color='#4575b4', edgecolor='k', linewidth=0.5)
+
+    ax3.bar_label(bars_A, padding=3, fmt='%.0f', fontsize=6, color='#d73027')
+    ax3.bar_label(bars_B, padding=3, fmt='%.0f', fontsize=6, color='#4575b4')
+
+    ax3.set_ylabel(f"Regional cumulative WBDD > {threshold}°C")
+    ax3.set_xticks(x)
+    ax3.set_xticklabels(top_abbrevs, rotation=45, ha='right')
+    
+    if legend_labels is not None:
+        handles, _ = ax3.get_legend_handles_labels()
+        ax3.legend(handles=handles, labels=legend_labels[:2], frameon=False, 
+                   loc='upper left', bbox_to_anchor=(0.1, 1.0))
+    else:
+        ax3.legend(frameon=False, loc='upper left', bbox_to_anchor=(0.05, 1.0))
+
+    ax3.grid(axis='y', linestyle=':', alpha=0.5)
+    ax3.spines['top'].set_visible(False)
+    ax3.spines['right'].set_visible(False)
+
+    # --- Inset Map ---
+    ax_inset = ax3.inset_axes([0.60, 0.25, 0.40, 0.75], projection=ccrs.PlateCarree())
+    
+    ax_inset.add_feature(cfeature.OCEAN, facecolor='lightblue', zorder=1)
+    ax_inset.add_feature(cfeature.LAND, facecolor='gray', zorder=1) 
+    
+    ax_inset.add_geometries(ar6_land.polygons, crs=ccrs.PlateCarree(), 
+                            facecolor='white', edgecolor='none', zorder=2, alpha=0.7)
+    
+    ar6_land.plot(ax=ax_inset, label='abbrev',
+                  line_kws={'linewidth': 0.5, 'color': 'black', 'zorder': 4}, 
+                  text_kws={'fontsize': 5, 'zorder': 5, 'fontweight': 'bold', 
+                            'color': 'black', 'path_effects': [pe.Normal()],
+                            'bbox': dict(facecolor='none', edgecolor='none', pad=0)})
+    
+    ax_inset.set_extent([-180, 180, -60, 90], crs=ccrs.PlateCarree())
+    ax_inset.set_title('')
+
+    if save_path:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+    return 

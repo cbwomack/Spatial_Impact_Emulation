@@ -95,7 +95,7 @@ def run_fair_co2_equiv(df_co2_equiv, EPPA_start_year_half, model='MPI-ESM1-2-LR'
     
     return f
 
-def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None, n_members=None, save=False, save_path=None):
+def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None, n_members=None, save_path=None):
     """
     Loads emissions data, selects n_members, and interpolates to annual steps.
     Returns a DataFrame with Years as the index and Ensemble Members as columns.
@@ -130,7 +130,7 @@ def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None
     # 5. Reindex to full annual range (2007-2100) and fill gaps linearly
     df_annual = df.reindex(range(EPPA_start_year, 2101)).interpolate(method='linear')
 
-    if save:
+    if save_path:
         save_path = f'data/EPPA/processed/{save_path}'
         if not is_csv:
             save_path += f'_{sheet_name}'
@@ -139,11 +139,11 @@ def load_EPPA_emissions(file_path, EPPA_start_year, is_csv=True, sheet_name=None
 
     return df_annual/1000
 
-def EPPA_to_FaIR(EPPA_sheets, EPPA_path, EPPA_start_year, EPPA_start_year_half, is_csv, save=False, save_path=None):
+def EPPA_to_FaIR(EPPA_sheets, EPPA_path, EPPA_start_year, EPPA_start_year_half, is_csv, save_path=None):
 
     f_emis_dict, f_temp_dict = {}, {}
     for sheet_name in EPPA_sheets:
-        EPPA_df = load_EPPA_emissions(EPPA_path, EPPA_start_year, is_csv, sheet_name, save=save, save_path=save_path)
+        EPPA_df = load_EPPA_emissions(EPPA_path, EPPA_start_year, is_csv, sheet_name, save_path=save_path)
         f = run_fair_co2_equiv(EPPA_df, EPPA_start_year_half)
         f_emis_dict[sheet_name] = np.squeeze(f.emissions.loc[dict(specie='CO2 FFI')].values)
         f_temp_dict[sheet_name] = np.squeeze(f.temperature.loc[dict(layer=0)].values)
@@ -575,16 +575,8 @@ def get_global_annual_anomaly(ds, variable, emulator):
     """
     # 1. Get Climatology for the variable
     clim = emulator.climatology[variable]
-    
-    # --- Unit Check (Critical for 'tas') ---
-    # If ds is in Celsius (mean < 100) and clim is in Kelvin (mean > 200),
-    # convert clim to Celsius to match.
-    if variable == 'tas' and ds[variable].mean() < 100 and clim.mean() > 200:
-        clim = clim - 273.15
 
     # 2. Calculate Anomaly Field
-    # .groupby("time.month") aligns the specific months (1-12) 
-    # of the dataset with the 'month' coordinate of the climatology
     anom_field = ds[variable].groupby("time.month") - clim
     
     # 3. Create Spatial Weights (Cosine Latitude)
@@ -610,7 +602,8 @@ def generate_emulated_data(
     target_forcing: list,
     target_months: list,
     variables: list = ["tas", "pr", "hurs", "sfcWind"],
-    seed: int = 42
+    seed: int = 42,
+    add_climatology: bool = False
 ) -> None:
     """
     Generates emulated climate trajectories and appends them to a netCDF file.
@@ -659,6 +652,10 @@ def generate_emulated_data(
                     current_seed = np.random.randint(1e9) 
                     
                     samples_month = emulator(gmst=gmst, month=m, seed=current_seed, xarray=True)
+                    if add_climatology:
+                        clim = emulator.climatology(month=m)
+                        for var in variables: 
+                            samples_month[var] = samples_month[var] + clim[var].values
                     samples_month = samples_month.reset_coords(drop=True) # Ensure assignment
                     samples_year.append(samples_month)
                     _ = pbar.update(1)
@@ -668,8 +665,8 @@ def generate_emulated_data(
                 samples_forcing.append(samples_year_ds)
 
             # Concatenate across years -> dims (year, month, member, lat, lon)
-            samples_forcing_ds = xr.concat(samples_forcing, dim=pd.Index(target_years, name="year"))
-            samples_forcing_ds = samples_forcing_ds.transpose("year", "month", "member", "lat", "lon")
+            samples_forcing_ds = xr.concat(samples_forcing, dim=pd.Index(target_years, name="time"))
+            samples_forcing_ds = samples_forcing_ds.transpose("time", "month", "member", "lat", "lon")
 
             # Append this trajectory to the netCDF4 file
             if nc is None:
@@ -871,7 +868,7 @@ def compare_warming_levels_regional(ds_1, ds_2, gmst_1, gmst_2, month, fdr_q=0.0
 
 ###
 
-def process_benchmark_data(emulator_path, baseline_path):
+def process_benchmark_data(emulator_path, baseline_path, output_dir, output_file_emulated, output_file_base):
     """
     Loads raw data, applies patches (units/NaNs), computes metrics,
     and returns two lightweight datasets ready for plotting.
@@ -883,6 +880,10 @@ def process_benchmark_data(emulator_path, baseline_path):
     ds_metrics_base : xr.Dataset
         Contains {var}_mean, {var}_std, {var}_p95 for the baseline.
     """
+    os.makedirs(output_dir, exist_ok=True)
+    output_path_emulated = os.path.join(output_dir, output_file_emulated)
+    output_path_base = os.path.join(output_dir, output_file_base)
+
     vars_to_process = ['tas', 'hurs', 'pr', 'sfcWind']
     
     # Initialize output containers
@@ -905,16 +906,16 @@ def process_benchmark_data(emulator_path, baseline_path):
             print(f"ERROR: Could not find {base_file}")
             continue
 
-        # --- 2. Unit Homogenization ---
-        # A. Temperature: Baseline (K) -> C
+        # Temperature: K -> C
         if var == 'tas':
             # Baseline
             ds_base_raw = ds_base_raw.copy()
             ds_base_raw[var] = ds_base_raw[var] - 273.15
-            # New Emulator
-            if ds_new_raw[var].mean() > 200:
-                ds_new_raw[var] = ds_new_raw[var] - 273.15
+            
+            # Emulator
+            ds_new_raw[var] = ds_new_raw[var] - 273.15
 
+        """
         # B. Precip: kg m-2 s-1 -> mm/day
         if var == 'pr':
             # Check Baseline
@@ -923,8 +924,9 @@ def process_benchmark_data(emulator_path, baseline_path):
             # Check New Emulator
             if ds_new_raw[var].mean() < 0.1:
                 ds_new_raw[var] = ds_new_raw[var] * 86400
+        """
 
-        # --- 3. Compute Metrics (The Expensive Part) ---
+        # --- 3. Compute Metrics ---
         
         # New Emulator
         ds_metrics_new[f"{var}_mean"] = ds_new_raw[var].mean(dim=['time', 'member']).compute()
@@ -936,7 +938,10 @@ def process_benchmark_data(emulator_path, baseline_path):
         ds_metrics_base[f"{var}_std"]  = ds_base_raw[var].std(dim='time').mean(dim='member').compute()
         ds_metrics_base[f"{var}_p95"]  = ds_base_raw[var].quantile(0.95, dim=['time', 'member']).compute()
 
-    return ds_metrics_new, ds_metrics_base
+    ds_metrics_new.to_netcdf(output_path_emulated)
+    ds_metrics_base.to_netcdf(output_path_base)
+
+    return 
 
 def load_seasonal_data(target_scenarios):
     scenario_datasets = []
@@ -959,3 +964,119 @@ def load_seasonal_data(target_scenarios):
     ds_seasonal = xr.concat(scenario_datasets, dim="scenario")
 
     return ds_seasonal
+
+# ============================================================
+# Part C: Emulating CMIP7 Wet Bulb Temperature
+# ============================================================
+
+def compute_cumulative_heat_stress(emulator, scenario_gmst_dict, years,
+                                   output_dir, output_file, threshold=31.0):
+    """
+    Computes the cumulative Wet Bulb Degree-Days (WBDD) > Threshold 
+    across all months, saving incrementally as xarray datasets to allow resuming.
+    """
+    
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # 1. Prepare Static Data & Compile Emulator
+    grid_template = emulator.climatology['tas'].isel(month=0, drop=True)
+    
+    weights = np.cos(np.deg2rad(grid_template.lat))
+    weights.name = "weights"
+    
+    days_in_month = {1:31, 2:28.25, 3:31, 4:30, 5:31, 6:30, 
+                     7:31, 8:31, 9:30, 10:31, 11:30, 12:31}
+
+    print(f"Starting Global Cumulative Analysis (Threshold > {threshold}°C)...")
+    
+    scenario_datasets = []
+
+    # 2. Loop Over Scenarios
+    for name, gmst_series in scenario_gmst_dict.items():
+        print(f"\nProcessing Scenario: {name}")
+        
+        # 3. Create a scenario-specific checkpoint file path
+        scenario_output_path = os.path.join(output_dir, f"{name}_{output_file}")
+        
+        processed_years = []
+        if os.path.exists(scenario_output_path):
+            with xr.open_dataset(scenario_output_path) as ds_exist:
+                history_ds = ds_exist.load()
+            
+            processed_years = history_ds.year.values.tolist()
+            
+            print(f"  Found existing data for {name}. Resuming from year {processed_years[-1]}...")
+            cumulative_grid = history_ds['cumulative_wbdd'].sel(year=processed_years[-1])
+            
+        else:
+            history_ds = None
+            cumulative_grid = xr.zeros_like(grid_template)
+            print(f"  No existing data found for {name}. Starting fresh...")
+
+        # Calculate steps for the progress bar
+        n_years = len(years)
+        n_months = 12
+        done_months = len(processed_years) * n_months
+
+        # 4. Loop over years
+        with tqdm(total=n_years * n_months, initial=done_months) as pbar:
+            for i, year in enumerate(years):
+                # Skip if this year was loaded from the checkpoint
+                if year in processed_years:
+                    continue
+                    
+                current_gmst = gmst_series[i]
+                year_stress_accum = xr.zeros_like(grid_template)
+                
+                # 5. Loop over months
+                for m in range(1, 13):
+                    pbar.set_description(f"{name} | {m:02d}/{year} | ΔΤ={current_gmst:.2f}")
+                    clim_m = emulator.climatology.sel(month=m)
+                    ds_anom = emulator(current_gmst, m, xarray=True)
+                    
+                    ds_inputs = xr.Dataset()
+                    ds_inputs['tas'] = (ds_anom['tas'] + clim_m['tas']) - 273.15 
+                    ds_inputs['hurs'] = (ds_anom['hurs'] + clim_m['hurs']).clip(0, 100) 
+                    
+                    ds_inputs = add_wet_bulb(ds_inputs)
+                    
+                    excess = (ds_inputs['wet_bulb'] - threshold).clip(min=0).fillna(0)
+                    monthly_wbdd = excess * days_in_month[m]
+                    
+                    mean_monthly_stress = monthly_wbdd.mean(dim='member')
+                    year_stress_accum = year_stress_accum + mean_monthly_stress
+                    pbar.update(1)
+                
+                # 6. Accumulate data
+                cumulative_grid = cumulative_grid + year_stress_accum
+                glob_avg = cumulative_grid.weighted(weights).mean(dim=['lat', 'lon']).item()
+                
+                ds_year = xr.Dataset(
+                    data_vars={
+                        'annual_wbdd': (['year', 'lat', 'lon'], [year_stress_accum.values]),
+                        'cumulative_wbdd': (['year', 'lat', 'lon'], [cumulative_grid.values]),
+                        'global_avg_cumulative': (['year'], [glob_avg])
+                    },
+                    coords={
+                        'year': [year],
+                        'lat': grid_template.lat,
+                        'lon': grid_template.lon
+                    }
+                )
+                
+                # 7. Append history and save
+                if history_ds is None:
+                    history_ds = ds_year
+                else:
+                    history_ds = xr.concat([history_ds, ds_year], dim='year')
+                    
+                history_ds.to_netcdf(scenario_output_path)
+
+        history_ds = history_ds.expand_dims(scenario=[name])
+        scenario_datasets.append(history_ds)
+        
+    # Combine all scenarios into one master dataset and save the final combined file
+    ds_master = xr.concat(scenario_datasets, dim='scenario')
+    ds_master.to_netcdf(os.path.join(output_dir, output_file))
+    
+    return ds_master

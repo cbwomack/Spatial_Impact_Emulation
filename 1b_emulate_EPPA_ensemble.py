@@ -9,7 +9,7 @@ import os
 # ============================================================
 ESM = "MPI-ESM1-2-LR"
 VARIABLES = ["tas", "pr", "hurs", "sfcWind"]
-N_SAMPLES = 50 
+N_SAMPLES = 250 
 
 EPPA_PATH_RAW = 'data/EPPA/raw/All_EPPA_Ensembles_Global_CO2eq.xlsx'
 EPPA_START_YEAR = 2020
@@ -28,6 +28,7 @@ f, f_emis_dict, f_temp_dict = utils.EPPA_to_FaIR(EPPA_SHEETS, EPPA_PATH_RAW,
                                                  IS_CSV)
 
 # Instantiate emulator
+print("Downloading weights and compiling...")
 emulator = climemu.build_emulator(ESM)
 emulator.load()
 
