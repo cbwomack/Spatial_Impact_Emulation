@@ -210,6 +210,18 @@ wandb/
 # Additional
 MITEarthSampler/
 committee_figs/
-data/
+data/downscaled/
+data/emulated/
+data/impacts/
+data/climemu_outputs/
+data/processed/
+data/*.nc
 Figures/
 .claude
+
+# Un-ignore the small FaIR/EPPA inputs needed to reproduce the pipeline
+# (everything else under data/ is too large for GitHub - see README)
+!data/EPPA/
+!data/EPPA/**
+!data/FaIR/
+!data/FaIR/**

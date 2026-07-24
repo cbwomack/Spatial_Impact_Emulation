@@ -1222,3 +1222,127 @@ def plot_regional_fire_comparison(
 
     if save_path:
         fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+    return
+
+# ============================================================
+# Appendix A: Chronic vs. Acute Wet Bulb Heat Risk
+# ============================================================
+
+def plot_chronic_vs_acute_risk(
+    wbdd_annual_ds: xr.DataArray,
+    std_monthly_ds: xr.Dataset,
+    save_path: str = None,
+) -> None:
+    """
+    Creates a scatter plot comparing annual cumulative WBDD > 25°C (chronic
+    heat risk) against the local-summer daily wet-bulb temperature standard
+    deviation (acute heat risk) for all IPCC AR6 land regions, with an inset
+    map of the AR6 regions for reference.
+    """
+    # 1. Fetch all AR6 land regions
+    ar6_land = regionmask.defined_regions.ar6.land
+
+    # Pre-calculate masks and weights to save compute time
+    mask_2d = ar6_land.mask(wbdd_annual_ds)
+    weights_2d = np.cos(np.deg2rad(wbdd_annual_ds.lat)).broadcast_like(wbdd_annual_ds)
+
+    x_wbdd = []
+    y_std = []
+    valid_regions = []
+    region_colors = []
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+
+        for num in ar6_land.numbers:
+            reg = ar6_land[num]
+            reg_abbrev = reg.abbrev
+
+            # --- Dynamically determine NH vs SH Summer ---
+            # reg.centroid gives (lon, lat). Index 1 is the latitude.
+            centroid_lat = reg.centroid[1]
+            if centroid_lat >= 0:
+                months = [6, 7, 8]  # Northern Hemisphere (JJA)
+                color = '#d73027'   # Red
+            else:
+                months = [12, 1, 2] # Southern Hemisphere (DJF)
+                color = '#4575b4'   # Blue
+
+            # --- X-Axis: Annual Cumulative WBDD ---
+            reg_wbdd = wbdd_annual_ds.where(mask_2d == num)
+            mean_wbdd = reg_wbdd.weighted(weights_2d).mean(skipna=True).item()
+
+            # --- Y-Axis: Summer Daily Standard Deviation ---
+            # (Assuming the variable is 'std')
+            summer_std = std_monthly_ds['wbts'].where(std_monthly_ds['month'].isin(months), drop=True).mean(dim='month')
+            reg_std = summer_std.where(mask_2d == num)
+            mean_std = reg_std.weighted(weights_2d).mean(skipna=True).item()
+
+            # Append if data exists for this region
+            if not np.isnan(mean_wbdd) and not np.isnan(mean_std):
+                x_wbdd.append(mean_wbdd * 5)
+                y_std.append(mean_std)
+                valid_regions.append(reg_abbrev)
+                region_colors.append(color)
+
+    # 3. Calculate Quadrant Thresholds (Medians)
+    med_x = np.median(x_wbdd)
+    med_y = np.median(y_std)
+
+    # 4. Plotting Setup
+    fig, ax = plt.subplots(figsize=(12, 10)) # Made slightly larger to fit all 46 labels
+
+    # Plot the points
+    ax.scatter(x_wbdd, y_std, s=120, c=region_colors, edgecolor='black', alpha=0.8, zorder=3)
+
+    # Annotate the Regions
+    for i, txt in enumerate(valid_regions):
+        ax.annotate(txt, (x_wbdd[i], y_std[i]),
+                    xytext=(5, 4), textcoords='offset points',
+                    fontsize=8, fontweight='bold', zorder=4)
+
+    # --- Quadrant Labels ---
+    bbox_props = dict(boxstyle="round,pad=0.3", fc="white", ec="gray", lw=1, alpha=0.8)
+
+    # Legend for the point colors
+    patch_jja = mpatches.Patch(color='#d73027', label='NH Summer (JJA)')
+    patch_djf = mpatches.Patch(color='#4575b4', label='SH Summer (DJF)')
+    ax.legend(handles=[patch_jja, patch_djf], frameon=False, loc='lower left', ncol=2)
+
+    # Aesthetics
+    ax.set_xlabel("Regional cumulative wet-bulb degree-days > 25°C", fontsize=12)
+    ax.set_ylabel("Regional mean summer daily wet-bulb temp. standard deviation (°C)", fontsize=12)
+
+    ax.grid(True, linestyle=':', alpha=0.5, zorder=0)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+
+    ax_inset = ax.inset_axes([0.40, 0.35, 0.70, 0.95], projection=ccrs.PlateCarree())
+
+    # 1. Base Map: Light blue ocean and gray continents (Layer 1)
+    ax_inset.add_feature(cfeature.OCEAN, facecolor='lightblue', zorder=1)
+    ax_inset.add_feature(cfeature.LAND, facecolor='gray', zorder=1) # Change to 'lightgray' if preferred
+
+    # 2. Opaque White Regions: Fill the AR6 polygons with white over the continents (Layer 2)
+    ax_inset.add_geometries(ar6_land.polygons, crs=ccrs.PlateCarree(),
+                            facecolor='white', edgecolor='none', zorder=2, alpha=0.7)
+
+    # 3. Coastlines (Layer 3)
+
+    # 4. Outlines and Labels: Pure black text forced by pe.Normal() (Layers 4 & 5)
+    ar6_land.plot(ax=ax_inset, label='abbrev',
+                  line_kws={'linewidth': 0.5, 'color': 'black', 'zorder': 4},
+                  text_kws={'fontsize': 5, 'zorder': 5, 'fontweight': 'bold',
+                            'color': 'black', 'path_effects': [pe.Normal()],
+                            'bbox': dict(facecolor='none', edgecolor='none', pad=0)})
+
+    ax_inset.set_extent([-180, 180, -60, 90], crs=ccrs.PlateCarree())
+    ax_inset.set_title('')
+
+    plt.tight_layout()
+
+    if save_path:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+    return None
