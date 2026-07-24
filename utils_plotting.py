@@ -1,25 +1,49 @@
-# Imports
-from tkinter.tix import DirSelectBox
+# ============================================================
+# Author: Christopher B. Womack
+# Coding assistance provided by Claude Sonnet 5 and Gemini 3.1 Pro.
+# Responsibility for the final manuscript/code lies entirely with the authors.
+# GAI tools are not listed as authors and do not bear responsibility for the
+# final outcomes.
+# ============================================================
+
+# Core
 import numpy as np
+import xarray as xr
+import warnings
+
+# Plotting
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
+import matplotlib.patheffects as pe
+
+# Scientific color maps
+# https://www.fabiocrameri.ch/colourmaps/
 from cmcrameri import cm
 import cmocean
 
-import regionmask
-import xarray as xr
-import matplotlib.pyplot as plt
-
+# Geospatial
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 from cartopy.util import add_cyclic_point
+import regionmask
 
+# Interpolation
+from scipy.interpolate import interp1d
 
-def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
+# ============================================================
+# Part A: Benchmarking the MIT Earth Sampler against MIT IGSM outputs
+# ============================================================
+
+def plot_benchmark_metrics(
+    ds_new: xr.Dataset,
+    ds_base: xr.Dataset,
+    save_path: str | None = None,
+) -> None:
     """
     Plots the pre-computed benchmark metrics.
-    
+
     Parameters:
     -----------
     ds_new : xr.Dataset
@@ -29,12 +53,12 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
     """
     vars_to_plot = ['tas', 'pr', 'hurs', 'sfcWind']
     var_titles = {
-        'tas': '[°C]', 'hurs': '[%]', 
+        'tas': '[°C]', 'hurs': '[%]',
         'pr': '[mm/day]', 'sfcWind': '[m/s]'
     }
     var_names = ['Temperature', 'Precipitation', 'Relative Humidity', 'Wind Speed']
-    
-    fig, axes = plt.subplots(8, 3, figsize=(18, 30), 
+
+    fig, axes = plt.subplots(8, 3, figsize=(18, 30),
                              subplot_kw={'projection': ccrs.Robinson()})
     plt.subplots_adjust(hspace=0.35, wspace=0.01)
 
@@ -60,11 +84,11 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
             """Calculates shared vmin/vmax, with optional symmetry for temperature."""
             v_min = float(min(ds1[f"{var_name}_{metric}"].min(), ds2[f"{var_name}_{metric}"].min()))
             v_max = float(max(ds1[f"{var_name}_{metric}"].max(), ds2[f"{var_name}_{metric}"].max()))
-            
+
             if symmetric and var_name == 'tas':
                 abs_max = max(abs(v_min), abs(v_max))
                 return (-abs_max, abs_max)
-            
+
             return (v_min, v_max)
 
         # 2. Determine Limits (Shared Colorbar)
@@ -78,8 +102,8 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
         def plot_map(ax, data, title, vmin, vmax, cmap):
             # Cyclic point
             data_cyc, lon_cyc = add_cyclic_point(data.values, coord=data['lon'])
-            im = ax.pcolormesh(lon_cyc, data['lat'], data_cyc, 
-                               transform=ccrs.PlateCarree(), 
+            im = ax.pcolormesh(lon_cyc, data['lat'], data_cyc,
+                               transform=ccrs.PlateCarree(),
                                cmap=cmap, vmin=vmin, vmax=vmax)
             ax.coastlines(linewidth=0.5)
             ax.set_title(title, fontsize=12, fontweight='bold')
@@ -99,18 +123,18 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
             """Adds a horizontal colorbar in the gap between two vertical axes."""
             pos_base = ax_top.get_position()
             pos_new = ax_bottom.get_position()
-            
+
             # Calculate exact center between the two plots
             gap_center = (pos_base.y0 + pos_new.y1) / 2
             cax_height = 0.004
             cbar_width = pos_base.width * 0.5
-            
+
             # Create the colorbar axis [left, bottom, width, height]
-            cax = fig.add_axes([pos_base.x0 + (pos_base.width - cbar_width)/2, 
-                                gap_center - (cax_height/2), 
-                                cbar_width, 
+            cax = fig.add_axes([pos_base.x0 + (pos_base.width - cbar_width)/2,
+                                gap_center - (cax_height/2),
+                                cbar_width,
                                 cax_height])
-            
+
             cb = fig.colorbar(im, cax=cax, orientation='horizontal')
             cb.ax.xaxis.set_ticks_position('top')
             cb.ax.tick_params(labelsize=8, pad=2)
@@ -120,15 +144,15 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
         # Row indices
         row_base = i * 2
         row_new  = i * 2 + 1
-        
+
         # --- Plotting Columns ---
-        
+
         # Col 1: Mean
         if i == 0:
             titles = ["Mean","Standard Deviation","95th Percentile"]
         else:
             titles = ["","",""]
-            
+
         im_mean = plot_map(axes[row_base, 0], mean_base, titles[0], *lims['mean'], cmap=cmap_mean)
         plot_map(axes[row_new, 0], mean_new, "", *lims['mean'], cmap=cmap_mean)
 
@@ -151,7 +175,18 @@ def plot_benchmark_metrics(ds_new, ds_base, save_path=None):
     if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
-def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=None, save_path=None):
+# ============================================================
+# Part B: EPPA ensemble emulation and regional climatological comparisons
+# ============================================================
+
+def plot_EPPA_emis_and_temp(
+    f: "FAIR",
+    f_emis_dict: dict[str, np.ndarray],
+    f_temp_dict: dict[str, np.ndarray],
+    EPPA_sheets: list[str],
+    fig: plt.Figure | None = None,
+    save_path: str | None = None,
+) -> None:
     """
     Create plots of emissions (EPPA) and temperatures (FaIR)
     for a set of scenarios.
@@ -162,7 +197,7 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=None, 
 
     gs = fig.add_gridspec(1, 4, width_ratios=[0.03, 1, 1, 0.03], wspace=0.15)
     axes = [fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 2])]
-    
+
     labels = ['(a)', '(b)']
 
     colors = [cm.osloS, cm.lajollaS]
@@ -193,7 +228,7 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=None, 
         axes[j].set_xlim([2021, 2100])
         axes[j].set_xlabel('Year', fontsize=14)
 
-        axes[j].text(-0.075, 1.0, labels[j], transform=axes[j].transAxes, 
+        axes[j].text(-0.075, 1.0, labels[j], transform=axes[j].transAxes,
                      fontsize=16, fontweight='bold', va='bottom', ha='right')
 
         if j == 0:
@@ -206,12 +241,21 @@ def plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=None, 
     if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
-def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None):
+def plot_significance_map(
+    ds: xr.Dataset,
+    variable: str,
+    ax: plt.Axes | None = None,
+    cmap: str | None = None,
+    vmin: float | None = None,
+    vmax: float | None = None,
+):
     """
-    Plot a single variable's difference with significance hatching,
-    and append the area-weighted percentage of significant change.
+    Plots a single regionally-aggregated variable's difference (mapped back onto
+    a 1x1 degree grid via the IPCC AR6 region polygons) with significance
+    hatching, and appends the area-weighted percentage of significant change.
+    Returns the plotted mappable (for building a shared colorbar).
     """
-    
+
     # --- Smart Variable Detection ---
     if variable not in ds:
         if f"{variable}_diff" in ds:
@@ -223,10 +267,10 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
         plot_var = variable
         base_name = variable.replace('_diff', '')
         sig_var = f"{base_name}_significant"
-    
+
     if cmap is None:
-        if 'tas' in plot_var: cmap = 'RdBu_r'   
-        elif 'pr' in plot_var: cmap = 'BrBG'    
+        if 'tas' in plot_var: cmap = 'RdBu_r'
+        elif 'pr' in plot_var: cmap = 'BrBG'
         elif 'hurs' in plot_var: cmap = 'BrBG'
         else: cmap = 'viridis'
 
@@ -236,25 +280,25 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
     # Create a standard 1x1 degree grid
     grid_lon = np.arange(-179.5, 180, 1)
     grid_lat = np.arange(-89.5, 90, 1)
-    
+
     # Generate the AR6 mask for this standard grid
     ar6_mask = regionmask.defined_regions.ar6.land.mask(grid_lon, grid_lat).values
-    
+
     # Initialize empty 2D arrays with NaNs (oceans will remain NaN)
     data_2d = np.full(ar6_mask.shape, np.nan)
     sig_2d = np.full(ar6_mask.shape, np.nan)
-    
+
     # Fill the polygons with the regional values
     for r_idx in ds['region'].values:
         val = ds[plot_var].sel(region=r_idx).item()
         sig = ds[sig_var].sel(region=r_idx).item()
         data_2d[ar6_mask == r_idx] = val
         sig_2d[ar6_mask == r_idx] = sig
-        
+
     # Convert back to xarray so your original code works seamlessly
     data = xr.DataArray(data_2d, coords=[grid_lat, grid_lon], dims=['lat', 'lon'])
     sig_da = xr.DataArray(sig_2d, coords=[grid_lat, grid_lon], dims=['lat', 'lon'])
-    
+
     # Reassign variables to match your original variable names
     mask = sig_2d
     lat = data['lat']
@@ -263,7 +307,7 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
 
     # --- Calculate Area-Weighted Significance ---
     weights = np.cos(np.deg2rad(lat))
-    
+
     weights_2d = weights.broadcast_like(sig_da)
     total_area = weights_2d.where(sig_da.notnull()).sum()
     sig_area = weights_2d.where(sig_da == 1).sum()
@@ -276,7 +320,7 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
     if ax is None:
         fig = plt.figure(figsize=(10, 5))
         ax = plt.axes(projection=ccrs.Robinson())
-    
+
     ax.add_feature(cfeature.COASTLINE, linewidth=0.8)
 
     ax.add_geometries(
@@ -291,11 +335,11 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
     # --- Plot Data ---
     if vmax is None:
         vmax = np.max(np.abs(data.values[~np.isnan(data.values)])) # Added simple NaN safeguard
-        if vmax == 0 or np.isnan(vmax): vmax = 0.1 
+        if vmax == 0 or np.isnan(vmax): vmax = 0.1
     if vmin is None:
         vmin = -vmax
-    if vmax == 0: vmax = 0.1 
-    
+    if vmax == 0: vmax = 0.1
+
     im = ax.pcolormesh(lon_cyc, lat, data_cyc, transform=ccrs.PlateCarree(),
                        cmap=cmap, vmin=-vmax, vmax=vmax, shading='auto')
 
@@ -304,17 +348,24 @@ def plot_significance_map(ds, variable, ax=None, cmap=None, vmin=None, vmax=None
                 colors='none', hatches=['...'])
 
     # --- Add Significance Text ---
-    ax.text(0.5, -0.10, f"Sig. area: {pct_sig:.2f}%", 
+    ax.text(0.5, -0.10, f"Sig. area: {pct_sig:.2f}%",
             transform=ax.transAxes, ha='center', va='top', fontsize=11)
-    
+
     return im
 
-def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=None, save_path=None):
+def plot_4x4_panel(
+    ds_jan_A: xr.Dataset,
+    ds_jan_B: xr.Dataset,
+    ds_jul_A: xr.Dataset,
+    ds_jul_B: xr.Dataset,
+    fig: plt.Figure | None = None,
+    save_path: str | None = None,
+) -> None:
     """
     Plots a 4-variable x 4-column grid.
     Columns: [Jan Comp A] [Jan Comp B]  |spacer|  [Jul Comp A] [Jul Comp B]
     """
-    
+
     variables = [
         ('tas', 'Temperature', cm.vik),
         ('pr', 'Precipitation', cm.broc_r),
@@ -323,15 +374,15 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=None, save_path=N
     ]
 
     var_titles = {
-        'tas': '[°C]', 'hurs': '[%]', 
+        'tas': '[°C]', 'hurs': '[%]',
         'pr': '[mm/day]', 'sfcWind': '[m/s]'
     }
-    
+
     col_labels = [
-        "Jan: Ref vs. 1.5°C", 
-        "Jan: 2.0°C vs. 1.5°C", 
-        "", 
-        "Jul: Ref vs. 1.5°C", 
+        "Jan: Ref vs. 1.5°C",
+        "Jan: 2.0°C vs. 1.5°C",
+        "",
+        "Jul: Ref vs. 1.5°C",
         "Jul: 2.0°C vs. 1.5°C"
         ]
 
@@ -339,70 +390,100 @@ def plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=None, save_path=N
         fig = plt.figure(figsize=(20, 10))
 
     fig.text(0, 0.99, '(c)', fontsize=16, fontweight='bold', va='bottom', ha='left')
-    
-    gs = gridspec.GridSpec(4, 5, figure=fig, 
+
+    gs = gridspec.GridSpec(4, 5, figure=fig,
                            width_ratios=[1, 1, 0.025, 1, 1],
-                           wspace=0.01, 
-                           hspace=0.025) 
+                           wspace=0.01,
+                           hspace=0.025)
 
     for row_idx, (var_code, var_name, cmap) in enumerate(variables):
-        
+
         datasets = [ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B]
-        grid_cols = [0, 1, 3, 4] 
-        
+        grid_cols = [0, 1, 3, 4]
+
         all_values = []
         for ds in datasets:
             v_name = var_code if var_code in ds else f"{var_code}_diff"
             all_values.append(np.max(np.abs(ds[v_name].values)))
-        
+
         row_vmax = max(all_values)
         if row_vmax == 0: row_vmax = 0.1
 
-        ims = [] 
+        ims = []
         for i, (ds, col_idx) in enumerate(zip(datasets, grid_cols)):
             ax = fig.add_subplot(gs[row_idx, col_idx], projection=ccrs.Robinson())
-            
+
             im = plot_significance_map(
-                ds, 
-                variable=var_code, 
-                ax=ax, 
+                ds,
+                variable=var_code,
+                ax=ax,
                 cmap=cmap,
-                vmin=-row_vmax, 
+                vmin=-row_vmax,
                 vmax=row_vmax,
             )
             ims.append(im)
-            
+
             if row_idx == 0:
                 ax.set_title(col_labels[col_idx], fontsize=14, pad=15, fontweight='bold')
 
             if col_idx == 0:
-                ax.text(-0.07, 0.55, var_name, va='center', ha='right', 
-                        rotation='vertical', transform=ax.transAxes, 
+                ax.text(-0.07, 0.55, var_name, va='center', ha='right',
+                        rotation='vertical', transform=ax.transAxes,
                         fontsize=12, fontweight='bold')
 
-        cbar = fig.colorbar(ims[-1], ax=[fig.axes[i] for i in range(len(fig.axes)-4, len(fig.axes))], 
+        cbar = fig.colorbar(ims[-1], ax=[fig.axes[i] for i in range(len(fig.axes)-4, len(fig.axes))],
                             orientation='vertical', pad=0.02, shrink=0.8, aspect=20)
-        
+
         cbar.ax.set_ylabel(var_titles[var_code], fontsize=10)
-    
+
     if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
 
-def plot_regional_histograms(ds, save_path=None):
+def plot_EPPA_regional_emulation(
+    f: "FAIR",
+    f_emis_dict: dict[str, np.ndarray],
+    f_temp_dict: dict[str, np.ndarray],
+    EPPA_sheets: list[str],
+    ds_jan_A: xr.Dataset,
+    ds_jan_B: xr.Dataset,
+    ds_jul_A: xr.Dataset,
+    ds_jul_B: xr.Dataset,
+    save_path: str | None = None,
+) -> None:
     """
-    Plots a 1/5 width map on the left highlighting an IPCC AR6 region, 
+    Composite figure combining `plot_EPPA_emis_and_temp` (top row: emissions and
+    temperature trajectories) with `plot_4x4_panel` (bottom rows: January/July
+    regional significance maps) into a single two-row figure.
+    """
+
+    fig = plt.figure(figsize=(16, 14), constrained_layout=True)
+    subfigs = fig.subfigures(nrows=2, ncols=1, height_ratios=[1, 2.5])
+    plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=subfigs[0])
+    plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=subfigs[1])
+
+    if save_path:
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+
+    plt.show()
+
+def plot_regional_histograms(
+    ds: xr.Dataset,
+    save_path: str | None = None,
+) -> None:
+    """
+    Plots a 1/5 width map on the left highlighting an IPCC AR6 region,
     and a 4/5 width histogram on the right showing the temperature distribution.
     Expects ds with dimensions: scenario, season, member, lat, lon.
     """
-    
+
     regions_to_plot = ["NWN", "WCE", "SAH", "SEA"]
     ar6_land = regionmask.defined_regions.ar6.land
-    
+
     mask_2d = ar6_land.mask(ds.lon, ds.lat)
     weights = np.cos(np.deg2rad(ds.lat))
-    
+
     box_colors = ['#E06666', '#6AA84F', '#F6B26B', '#8E7CC3']
-    
+
     blue_style = { # Winter
         'Ref':   {'fill': '#08519c', 'edge': '#08306b'},
         '2.0C':  {'fill': '#6baed6', 'edge': '#4292c6'},
@@ -413,43 +494,43 @@ def plot_regional_histograms(ds, save_path=None):
         '2.0C':  {'fill': '#fb6a4a', 'edge': '#ef3b2c'},
         '1.5C':  {'fill': '#fcbba1', 'edge': '#fc9272'}
     }
-    
+
     fig = plt.figure(figsize=(14, 8))
     gs = gridspec.GridSpec(4, 2, width_ratios=[1, 4], wspace=0.02)
-    
+
     scenario_order = ['Ref', '2.0C', '1.5C']
-    hist_axes = [] 
+    hist_axes = []
 
     # --- Map Window Size (in degrees) ---
-    lon_span = 100  
-    lat_span = 60  
+    lon_span = 100
+    lat_span = 60
 
     for row_idx, (reg_abbrev, b_color) in enumerate(zip(regions_to_plot, box_colors)):
-        
+
         # Get region index, polygon, and name
         reg_idx = ar6_land.map_keys(reg_abbrev)
         reg_poly = ar6_land.polygons[reg_idx]
-        
+
         # Get Centroid to center the map
         centroid_lon = reg_poly.centroid.x
         centroid_lat = reg_poly.centroid.y
         is_northern = centroid_lat >= 0
-        
+
         # --- Create Axes ---
         local_proj = ccrs.PlateCarree(central_longitude=centroid_lon)
         ax_map = fig.add_subplot(gs[row_idx, 0], projection=local_proj)
         ax_map.set_anchor('E')
-        
+
         if row_idx == 0:
             ax_hist = fig.add_subplot(gs[row_idx, 1])
         else:
             ax_hist = fig.add_subplot(gs[row_idx, 1], sharex=hist_axes[0])
         hist_axes.append(ax_hist)
 
-        label_letter = chr(97 + row_idx) 
-        ax_hist.text(0.05, 0.95, f'({label_letter})', transform=ax_hist.transAxes, 
+        label_letter = chr(97 + row_idx)
+        ax_hist.text(0.05, 0.95, f'({label_letter})', transform=ax_hist.transAxes,
                      fontsize=18, fontweight='bold', va='top', ha='right', color='black')
-        
+
         # ==========================================
         # 1. PLOT ZOOMED MAP (Left Column)
         # ==========================================
@@ -457,20 +538,20 @@ def plot_regional_histograms(ds, save_path=None):
         ax_map.add_feature(cfeature.OCEAN, facecolor='lightblue')
         ax_map.add_feature(cfeature.COASTLINE, linewidth=0.5)
         ax_map.add_feature(cfeature.BORDERS, linestyle=':', linewidth=0.5)
-        
+
         # Set extent using the centroid and fixed spans
         ax_map.set_extent([
-            -lon_span / 2, 
-            lon_span / 2, 
-            centroid_lat - lat_span / 2, 
+            -lon_span / 2,
+            lon_span / 2,
+            centroid_lat - lat_span / 2,
             centroid_lat + lat_span / 2
         ], crs=local_proj)
-        
+
         # Draw the IPCC Region Polygon
         ax_map.add_geometries([reg_poly], crs=ccrs.PlateCarree(),
-                              facecolor=b_color, edgecolor='black', 
+                              facecolor=b_color, edgecolor='black',
                               linewidth=1.5, alpha=0.6, zorder=5)
-                              
+
         # Update Title to "{region name} ({region_id})"
         ax_map.set_title(f"{reg_abbrev}", fontweight='bold', fontsize=11)
 
@@ -479,56 +560,56 @@ def plot_regional_histograms(ds, save_path=None):
         # ==========================================
         for s_name in scenario_order:
             for season in ['DJF', 'JJA']:
-                
+
                 # Verify data exists in the netCDF block before attempting selection
                 if s_name not in ds.scenario.values or season not in ds.season.values:
                     continue
-                
+
                 if season == 'DJF':
                     season_type = 'Win.' if is_northern else 'Sum.'
                     colors = blue_style if is_northern else red_style
-                else: 
+                else:
                     season_type = 'Sum.' if is_northern else 'Win.'
                     colors = red_style if is_northern else blue_style
-                
+
                 try:
                     # 1. Select the specific scenario and season from the master dataset
                     ds_slice = ds.sel(scenario=s_name, season=season)
-                    
+
                     # 2. Mask out everything except the current AR6 region
                     region_data = ds_slice['tas'].where(mask_2d == reg_idx)
-                    
+
                     # 3. Apply area weights and take the spatial mean
                     region_mean = region_data.weighted(weights).mean(dim=['lat', 'lon'])
-                    
+
                     # 4. Flatten the remaining dimensions (member, and month if it wasn't averaged yet)
                     local_vals = region_mean.values.flatten()
-                    
+
                     # 5. Drop any NaNs
                     local_vals = local_vals[~np.isnan(local_vals)]
-                    
+
                     if len(local_vals) == 0:
                         continue
-                        
+
                 except KeyError:
                     continue
-                
+
                 style = colors.get(s_name, {'fill':'gray', 'edge':'black'})
                 label = f"{season_type} {s_name}"
-                
-                ax_hist.hist(local_vals, bins=25, density=True, 
+
+                ax_hist.hist(local_vals, bins=25, density=True,
                              color=style['fill'], edgecolor=style['edge'], linewidth=1.2,
                              label=label, histtype='stepfilled', alpha=0.7)
-                
+
                 mean_val = np.mean(local_vals)
                 ax_hist.axvline(mean_val, color=style['edge'], linestyle='--', linewidth=1.5, zorder=3)
 
-        ax_hist.set_yticks([]) 
+        ax_hist.set_yticks([])
         ax_hist.spines['top'].set_visible(False)
         ax_hist.spines['right'].set_visible(False)
         ax_hist.spines['left'].set_visible(False)
         ax_hist.grid(axis='x', linestyle=':', alpha=0.4)
-        
+
         if row_idx < 3:
             ax_hist.tick_params(labelbottom=False)
 
@@ -536,85 +617,73 @@ def plot_regional_histograms(ds, save_path=None):
     h_win_ref = mpatches.Patch(color=blue_style['Ref']['fill'], label='Win. Ref')
     h_win_20  = mpatches.Patch(color=blue_style['2.0C']['fill'], label='Win. 2.0°C')
     h_win_15  = mpatches.Patch(color=blue_style['1.5C']['fill'], label='Win. 1.5°C')
-    
+
     h_sum_ref = mpatches.Patch(color=red_style['Ref']['fill'], label='Sum. Ref')
     h_sum_20  = mpatches.Patch(color=red_style['2.0C']['fill'], label='Sum. 2.0°C')
     h_sum_15  = mpatches.Patch(color=red_style['1.5C']['fill'], label='Sum. 1.5°C')
-    
+
     legend_handles = [
         h_win_ref, h_win_20, h_win_15,
         h_sum_ref, h_sum_20, h_sum_15
     ]
 
     hist_axes[0].legend(handles=legend_handles, loc='upper right', title='Season and Scenario',
-                        bbox_to_anchor=(1, 1.25), ncol=2, fontsize=9, frameon=True, 
+                        bbox_to_anchor=(1, 1.25), ncol=2, fontsize=9, frameon=True,
                         columnspacing=1.0, title_fontsize=12, fancybox=True, framealpha=0.8)
-    
+
     hist_axes[-1].set_xlabel("Temperature (°C)", fontsize=12)
-    
+
     if save_path:
         fig.savefig(save_path, bbox_inches='tight', dpi=300)
 
-def plot_EPPA_regional_emulation(f, f_emis_dict, f_temp_dict, EPPA_sheets, 
-                                 ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, 
-                                 save_path=None):
-    
-    fig = plt.figure(figsize=(16, 14), constrained_layout=True)
-    subfigs = fig.subfigures(nrows=2, ncols=1, height_ratios=[1, 2.5])
-    plot_EPPA_emis_and_temp(f, f_emis_dict, f_temp_dict, EPPA_sheets, fig=subfigs[0])
-    plot_4x4_panel(ds_jan_A, ds_jan_B, ds_jul_A, ds_jul_B, fig=subfigs[1])
-    
-    if save_path:
-        fig.savefig(save_path, dpi=300, bbox_inches='tight')
-        
-    plt.show()
+# ============================================================
+# Part C: Emulating CMIP7 Wet Bulb Temperature
+# ============================================================
 
-import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.colors as mcolors
-import matplotlib.patheffects as pe
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-import regionmask
-from scipy.interpolate import interp1d
-# Assuming cm (cmaps) is imported from palettable or similar in your script
-
-def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=None, 
-                                 interp=False, threshold=25, save_path=None,
-                                 legend_labels=None, top_n_regions=15):
+def plot_cumulative_stress_panel(
+    ds: xr.Dataset,
+    scenarios: list[str],
+    scenarios_gmst: dict[str, np.ndarray],
+    target_years: np.ndarray | None = None,
+    interp: bool = False,
+    threshold: float = 25,
+    save_path: str | None = None,
+    legend_labels: list[str] | None = None,
+    top_n_regions: int = 15,
+) -> None:
     """
-    Plots a 3-panel figure: 
+    Plots a 3-panel figure:
     Top Row: [Map A] [Global Time Series]
     Bottom Row: [Regional Bar Chart spanning both columns]
     """
     name_A, name_B = scenarios
-    
+
     # --- Extract Data from Master Dataset ---
     simulation_years = ds.year.values
-    
+
     # Extract the final year's cumulative map for both scenarios
     map_A_raw = ds['cumulative_wbdd'].sel(scenario=name_A).isel(year=-1)
     map_B_raw = ds['cumulative_wbdd'].sel(scenario=name_B).isel(year=-1)
-    
+
     # Extract the global time series
     ts_raw = {
         name_A: ds['global_avg_cumulative'].sel(scenario=name_A).values,
         name_B: ds['global_avg_cumulative'].sel(scenario=name_B).values
     }
-    
+
     # --- Interpolation Logic ---
     scale_factor = 1.0
     plot_years = simulation_years
     ts_data = ts_raw
-    
+
     if interp:
         if target_years is None:
             raise ValueError("Must provide 'target_years' (e.g., np.arange(2020, 2101)) when interp=True")
-        
-        dt = np.mean(np.diff(simulation_years)) 
-        scale_factor = dt 
+
+        dt = np.mean(np.diff(simulation_years))
+        scale_factor = dt
         print(f"Interpolating: Scaling cumulative totals by factor {scale_factor:.2f} (Avg timestep)")
-        
+
         plot_years = target_years
         ts_data = {}
         gmst_data = {}
@@ -628,9 +697,9 @@ def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=Non
             gmst_data[name] = f_gmst(target_years)
 
     # --- Plotting Setup ---
-    fig = plt.figure(figsize=(16, 10)) 
+    fig = plt.figure(figsize=(16, 10))
     gs = fig.add_gridspec(2, 2, height_ratios=[1, 1], hspace=0.3)
-    
+
     map_A = map_A_raw * scale_factor
     vmax = np.nanpercentile(map_A.values.flatten(), 99)
 
@@ -646,58 +715,58 @@ def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=Non
     # --- 1. Plot Map A (Top Left) ---
     # ==========================================
     ax1 = fig.add_subplot(gs[0, 0], projection=ccrs.Robinson())
-    
+
     # Panel Label (a)
     ax1.text(0.0, 1.05, "(a)", transform=ax1.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
-    
+
     im1 = ax1.pcolormesh(map_A.lon, map_A.lat, map_A, transform=ccrs.PlateCarree(),
                          cmap=custom_cmap, vmin=0.1, vmax=vmax, shading='auto')
-                         
+
     ax1.add_feature(cfeature.OCEAN, zorder=2, facecolor='white', edgecolor='k')
     ax1.coastlines(linewidth=0.5, zorder=3)
-    
+
     if legend_labels is not None:
         ax1.set_title(legend_labels[0], fontsize=14, fontweight='bold')
-    
-    plt.colorbar(im1, ax=ax1, orientation='horizontal', pad=0.05, shrink=0.8, 
+
+    plt.colorbar(im1, ax=ax1, orientation='horizontal', pad=0.05, shrink=0.8,
                  label='Cumulative Wet-Bulb Degree-Days (WBDD)', extend='min')
 
     # ==========================================
     # --- 2. Plot Time Series (Top Right) ---
     # ==========================================
     ax2 = fig.add_subplot(gs[0, 1])
-    
+
     # Panel Label (b)
     ax2.text(0.0, 1.05, "(b)", transform=ax2.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
-    
-    ax2.plot(plot_years, ts_data[name_A], label=name_A, linewidth=2.5, color='#d73027') 
-    ax2.plot(plot_years, ts_data[name_B], label=name_B, linewidth=2.5, color='#4575b4') 
-    ax2.fill_between(plot_years, ts_data[name_A], ts_data[name_B], 
+
+    ax2.plot(plot_years, ts_data[name_A], label=name_A, linewidth=2.5, color='#d73027')
+    ax2.plot(plot_years, ts_data[name_B], label=name_B, linewidth=2.5, color='#4575b4')
+    ax2.fill_between(plot_years, ts_data[name_A], ts_data[name_B],
                      color='gray', alpha=0.2, label='Avoided stress')
-    
+
     ax2.set_ylabel(f"Cumulative global avg. annual WBDD > {threshold}°C")
     ax2.set_xlabel("Year")
-    
+
     handles1, labels1 = ax2.get_legend_handles_labels()
     if legend_labels is not None:
         labels1 = legend_labels[:2] + ['Avoided stress'] if len(legend_labels) == 2 else legend_labels[:len(handles1)]
-        
+
     ax2.grid(linestyle=':', alpha=0.5)
     ax2.set_xlim([plot_years[0], plot_years[-1]])
     ax2.set_ylim(bottom=0)
 
     ax2_twin = ax2.twinx()
-    
+
     ax2_twin.plot(plot_years, gmst_data[name_A], label=f"{name_A} (GMST)", linewidth=2.0, linestyle='--', color=cm.actonS(2))
     ax2_twin.plot(plot_years, gmst_data[name_B], label=f"{name_B} (GMST)", linewidth=2.0, linestyle='--', color=cm.naviaS(4))
-    
+
     ax2_twin.set_ylabel("Global Mean Surface Temperature (°C)")
     ax2_twin.set_ylim([0,4])
-    
+
     handles2, labels2 = ax2_twin.get_legend_handles_labels()
     if legend_labels is not None:
         labels2 = [f"{legend_labels[0]} (GMST)", f"{legend_labels[1]} (GMST)"]
-    
+
     ax2.legend(handles1, labels1, frameon=False, loc='upper left')
     ax2_twin.legend(handles2, labels2, frameon=False, loc='lower right')
 
@@ -708,53 +777,51 @@ def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=Non
     # --- 3. Extra Subplot (Bottom Row) ---
     # ==========================================
     ax3 = fig.add_subplot(gs[1, :])
-    
+
     # Panel Label (c)
     ax3.text(0.0, 1.05, "(c)", transform=ax3.transAxes, fontsize=14, fontweight='bold', va='bottom', ha='left')
-    
-    import warnings
-    
+
     map_B = map_B_raw * scale_factor
-    
+
     ar6_land = regionmask.defined_regions.ar6.land
     mask = ar6_land.mask(map_A)
-    
+
     weights = np.cos(np.deg2rad(map_A.lat))
     weights_2d = weights.broadcast_like(map_A)
-    
+
     reg_means_A = []
     reg_means_B = []
     reg_abbrevs = []
-    
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        
+
         for num in ar6_land.numbers:
             region_mask = (mask == num)
-            
+
             if not region_mask.any():
                 continue
-                
+
             vals_A = map_A.where(region_mask)
             mean_A = vals_A.weighted(weights_2d).mean(skipna=True).values
-            
+
             vals_B = map_B.where(region_mask)
             mean_B = vals_B.weighted(weights_2d).mean(skipna=True).values
-            
+
             if not np.isnan(mean_A) and not np.isnan(mean_B):
                 reg_means_A.append(float(mean_A))
                 reg_means_B.append(float(mean_B))
                 reg_abbrevs.append(ar6_land[num].abbrev)
 
     sorted_indices = np.argsort(reg_means_A)[::-1]
-    
+
     top_indices = sorted_indices[:top_n_regions]
     top_A = np.array(reg_means_A)[top_indices]
     top_B = np.array(reg_means_B)[top_indices]
     top_abbrevs = np.array(reg_abbrevs)[top_indices]
 
     x = np.arange(len(top_abbrevs))
-    width = 0.35  
+    width = 0.35
 
     bars_A = ax3.bar(x - width/2, top_A, width, label=name_A, color='#d73027', edgecolor='k', linewidth=0.5)
     bars_B = ax3.bar(x + width/2, top_B, width, label=name_B, color='#4575b4', edgecolor='k', linewidth=0.5)
@@ -765,10 +832,10 @@ def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=Non
     ax3.set_ylabel(f"Regional cumulative WBDD > {threshold}°C")
     ax3.set_xticks(x)
     ax3.set_xticklabels(top_abbrevs, rotation=45, ha='right')
-    
+
     if legend_labels is not None:
         handles, _ = ax3.get_legend_handles_labels()
-        ax3.legend(handles=handles, labels=legend_labels[:2], frameon=False, 
+        ax3.legend(handles=handles, labels=legend_labels[:2], frameon=False,
                    loc='upper left', bbox_to_anchor=(0.1, 1.0))
     else:
         ax3.legend(frameon=False, loc='upper left', bbox_to_anchor=(0.05, 1.0))
@@ -779,23 +846,379 @@ def plot_cumulative_stress_panel(ds, scenarios, scenarios_gmst, target_years=Non
 
     # --- Inset Map ---
     ax_inset = ax3.inset_axes([0.60, 0.25, 0.40, 0.75], projection=ccrs.PlateCarree())
-    
+
     ax_inset.add_feature(cfeature.OCEAN, facecolor='lightblue', zorder=1)
-    ax_inset.add_feature(cfeature.LAND, facecolor='gray', zorder=1) 
-    
-    ax_inset.add_geometries(ar6_land.polygons, crs=ccrs.PlateCarree(), 
+    ax_inset.add_feature(cfeature.LAND, facecolor='gray', zorder=1)
+
+    ax_inset.add_geometries(ar6_land.polygons, crs=ccrs.PlateCarree(),
                             facecolor='white', edgecolor='none', zorder=2, alpha=0.7)
-    
+
     ar6_land.plot(ax=ax_inset, label='abbrev',
-                  line_kws={'linewidth': 0.5, 'color': 'black', 'zorder': 4}, 
-                  text_kws={'fontsize': 5, 'zorder': 5, 'fontweight': 'bold', 
+                  line_kws={'linewidth': 0.5, 'color': 'black', 'zorder': 4},
+                  text_kws={'fontsize': 5, 'zorder': 5, 'fontweight': 'bold',
                             'color': 'black', 'path_effects': [pe.Normal()],
                             'bbox': dict(facecolor='none', edgecolor='none', pad=0)})
-    
+
     ax_inset.set_extent([-180, 180, -60, 90], crs=ccrs.PlateCarree())
     ax_inset.set_title('')
 
     if save_path:
         fig.savefig(save_path, bbox_inches='tight', dpi=300)
 
-    return 
+    return
+
+def plot_regional_wet_bulb_distribution(
+    ds: xr.Dataset,
+    scenario_names: list[str],
+    s_names_short: list[str],
+    land_mask: xr.DataArray | None,
+    save_path: str | None = None,
+) -> tuple[plt.Figure, np.ndarray]:
+    """
+    Plots violin plots of wet bulb temperature distributions for IPCC AR6
+    SAS, NAU, and SEA regions. Includes a localized inset map for each.
+
+    Parameters:
+    -----------
+    ds : xr.Dataset
+        Master seasonal dataset with dims (scenario, month, member, lat, lon),
+        as produced by utils.generate_seasonal_data.
+    """
+    colors = {
+        scenario_names[0]: '#800000',
+        scenario_names[1]: '#fc7b03',
+        scenario_names[2]: '#d3a640',
+        scenario_names[3]: '#098740',
+        scenario_names[4]: '#0080d0',
+        scenario_names[5]: '#100060',
+    }
+
+    # 1. Define Regions and Seasons
+    ar6_land = regionmask.defined_regions.ar6.land
+
+    # Define the regions, titles, and the months to analyze
+    # Adjust the months array to whichever season represents peak stress for that region
+    region_specs = {
+        'SAS': {'title': 'South Asia (SAS)', 'months': [6, 7, 8]},
+        'NAU': {'title': 'Northern Australia (NAU)', 'months': [12, 1, 2]},
+        'SEA': {'title': 'Southeast Asia (SEA)', 'months': [6, 7, 8]}
+    }
+    regions_to_plot = ['SAS', 'NAU', 'SEA']
+
+    # 2. Generate Master AR6 Mask
+    master_ar6_mask = ar6_land.mask(ds)
+
+    # 3. Data Extraction Helper
+    def extract_ar6_data(ds_scn, region_abbrev, months):
+        """
+        Masks data by AR6 region and land mask, filters by months,
+        computes spatial weighted mean, returns flattened array.
+        """
+        # Get integer index for the region (e.g., SAS = 15)
+        reg_idx = ar6_land.map_keys(region_abbrev)
+
+        # A. Apply AR6 Region Mask
+        subset = ds_scn.where(master_ar6_mask == reg_idx)
+
+        # B. Apply Land Mask (> 0.5 threshold)
+        if land_mask is not None:
+            subset = subset.where(land_mask > 0.5)
+
+        # C. Filter for Season
+        if 'month' in subset.coords:
+            subset = subset.where(subset['month'].isin(months), drop=True)
+        else:
+            # Fallback if your dataset uses a datetime 'time' coordinate instead
+            subset = subset.sel(time=subset['time.dt.month'].isin(months))
+
+        # D. Calculate Spatial Weights
+        weights = np.cos(np.deg2rad(subset.lat))
+        weights.name = "weights"
+
+        # E. Compute Weighted Spatial Average
+        regional_avg = subset['wet_bulb'].weighted(weights).mean(dim=["lat", "lon"])
+
+        return regional_avg.values.flatten()
+
+    # 4. Process Data
+    plot_data = {reg: [] for reg in regions_to_plot}
+
+    for scn in scenario_names:
+        ds_scn = ds.sel(scenario=scn)
+        for reg in regions_to_plot:
+            vals = extract_ar6_data(ds_scn, reg, region_specs[reg]['months'])
+            # Drop any NaNs that might have survived the flatten
+            vals = vals[~np.isnan(vals)]
+            plot_data[reg].append(vals)
+
+    # 5. Plotting
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6), sharey=True)
+
+    for i, (ax, reg_abbrev) in enumerate(zip(axes, regions_to_plot)):
+        data = plot_data[reg_abbrev]
+        title = region_specs[reg_abbrev]['title']
+
+        # --- Main Violin Plot ---
+        parts = ax.violinplot(data, showmeans=False, showmedians=True, showextrema=False)
+
+        for j, pc in enumerate(parts['bodies']):
+            pc.set_facecolor(colors[scenario_names[j]])
+            pc.set_edgecolor('black')
+            pc.set_alpha(0.7)
+
+        ax.set_title(title, fontsize=14, fontweight='bold')
+        ax.set_xticks(np.arange(1, len(scenario_names) + 1))
+        ax.set_xticklabels(s_names_short, rotation=45, ha='right')
+        ax.grid(axis='y', linestyle='--', alpha=0.5)
+
+        means = [np.mean(d) for d in data]
+        ax.scatter(np.arange(1, len(data) + 1), means, color='white', edgecolor='black', zorder=10, label='Mean')
+
+        # Panel Label (a)/(b)/(c)
+        ax.text(0.0, 1.01, f"({chr(97 + i)})", transform=ax.transAxes, fontsize=16, fontweight='bold', va='bottom', ha='left')
+
+        if i == 0:
+            ax.set_ylabel("Regional mean wet-bulb temp. (°C)", fontsize=12)
+
+        # --- Inset Map ---
+        # Position: [x0, y0, width, height] in axes fraction coordinates
+        ax_inset = ax.inset_axes([0.03, 0.03, 0.25, 0.25], projection=ccrs.PlateCarree())
+
+        # Base styling
+        ax_inset.add_feature(cfeature.LAND, facecolor='lightgray', zorder=1)
+        ax_inset.add_feature(cfeature.OCEAN, facecolor='white', zorder=1)
+        ax_inset.coastlines(linewidth=0.5, zorder=2)
+
+        # Highlight the specific AR6 region
+        reg_idx = ar6_land.map_keys(reg_abbrev)
+        polygon = ar6_land.polygons[reg_idx]
+
+        ax_inset.add_geometries([polygon], crs=ccrs.PlateCarree(),
+                                facecolor='#d73027', edgecolor='black', alpha=0.6, zorder=3)
+
+        # Zoom the map dynamically to the region's bounding box + some padding
+        min_lon, min_lat, max_lon, max_lat = ar6_land[reg_idx].bounds
+        pad = 15 # degrees of padding around the region
+        ax_inset.set_extent([min_lon - pad, max_lon + pad, min_lat - pad, max_lat + pad], crs=ccrs.PlateCarree())
+
+        # Optional: Add a subtle border to the inset so it pops against the gridlines
+        for spine in ax_inset.spines.values():
+            spine.set_edgecolor('black')
+            spine.set_linewidth(0.5)
+
+    plt.tight_layout()
+
+    if save_path:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+    return fig, axes
+
+# ============================================================
+# Part D: Emulating CMIP7 Fire Weather / Vapor Pressure Deficit
+# ============================================================
+
+def plot_conus_grid(
+    ds: xr.Dataset,
+    scenario_names: list[str],
+    save_path: str | None = None,
+) -> None:
+    """
+    Plots a 2x4 grid of VPD over CONUS.
+
+    Parameters:
+    -----------
+    ds : xr.Dataset
+        VPD grid dataset with dims (year, season, scenario, lat, lon) and
+        variable 'vpd', as produced by utils.generate_fire_weather_grid.
+    """
+
+    years = ds.year.values.tolist()
+    name_A, name_B = scenario_names
+
+    # --- Configuration ---
+    fig = plt.figure(figsize=(22, 6), layout='constrained')
+
+    conus_extent = [-125, -66, 24, 50]
+    proj = ccrs.LambertConformal(central_longitude=-96, central_latitude=39)
+
+    cbar_label = "Vapor Pressure Deficit (kPa)"
+    hard_cap = 8.0
+    cmap_name = 'inferno'
+
+    # Determine Color Scale (Robust Max across all panels)
+    all_vals = ds['vpd'].values
+
+    # 99.5th percentile to handle outliers
+    vmax = np.nanpercentile(all_vals, 99.5)
+    if vmax > hard_cap: vmax = hard_cap
+
+    col_titles = [
+        r"$\it{High}$ (JJA)", r"$\it{VLHO}$ (JJA)",
+        r"$\it{High}$ (SON)", r"$\it{VLHO}$ (SON)"
+    ]
+
+    # --- Plotting Loop ---
+    plot_idx = 1
+    im = None
+
+    for year in years:
+        # Construct list of data arrays for this row
+        maps = [
+            ds['vpd'].sel(year=year, season='JJA', scenario=name_A),
+            ds['vpd'].sel(year=year, season='JJA', scenario=name_B),
+            ds['vpd'].sel(year=year, season='SON', scenario=name_A),
+            ds['vpd'].sel(year=year, season='SON', scenario=name_B)
+        ]
+
+        for col_idx, data in enumerate(maps):
+
+            ax = fig.add_subplot(2, 4, plot_idx, projection=proj)
+            ax.set_extent(conus_extent, crs=ccrs.PlateCarree())
+
+            # Plot Data with dynamic colormap
+            im = ax.pcolormesh(data.lon, data.lat, data, transform=ccrs.PlateCarree(),
+                               cmap=cmap_name, vmin=0, vmax=vmax, shading='auto')
+
+            # Mask Ocean (Zorder trick)
+            ax.add_feature(cfeature.OCEAN, facecolor='white', edgecolor='none', zorder=10)
+            ax.add_feature(cfeature.LAKES, facecolor='white', edgecolor='black', linewidth=0.3, zorder=10)
+
+            # Features
+            ax.add_feature(cfeature.BORDERS, linewidth=0.5, zorder=11)
+            ax.add_feature(cfeature.STATES, linewidth=0.3, edgecolor='gray', zorder=11)
+            ax.add_feature(cfeature.COASTLINE, linewidth=0.6, zorder=12)
+
+            # Titles & Labels
+            if col_idx == 0:
+                ax.text(-0.05, 0.5, str(year), va='center', ha='right',
+                        transform=ax.transAxes, fontsize=14, fontweight='bold', rotation='vertical')
+
+            if year == years[0]:
+                ax.set_title(col_titles[col_idx], fontsize=12)
+
+            plot_idx += 1
+
+    # --- Shared Colorbar ---
+    cbar = fig.colorbar(im, ax=fig.axes, orientation='vertical', fraction=0.02, pad=0.02, aspect=30)
+    cbar.set_label(cbar_label, fontsize=12)
+
+    if save_path:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
+
+def plot_regional_fire_comparison(
+    ds: xr.Dataset,
+    save_path: str | None = None,
+) -> None:
+    """
+    Plots a 2x2 grid of VPD with 95% CI across WNA, CNA, ENA, and NCA.
+    Shared axes ensure consistent scaling. Insets are placed in the
+    'central corner' of the 2x2 grid to draw the eye inward.
+
+    Parameters:
+    -----------
+    ds : xr.Dataset
+        Regional VPD time series dataset with dims (year, region) and variables
+        'vpd_realization_mean', 'vpd_realization_std', 'vpd_pattern_mean', as
+        produced by utils.generate_regional_vpd_timeseries.
+    """
+
+    years = ds.year.values
+    regions = ['WNA', 'CNA', 'ENA', 'NCA']
+    titles = [
+        'Western North America (WNA)',
+        'Central North America (CNA)',
+        'Eastern North America (ENA)',
+        'Northern Central America (NCA)'
+    ]
+
+    c_vpd = '#8e44ad'  # Wisteria Purple
+    ar6_land = regionmask.defined_regions.ar6.land
+
+    # --- 1. Pre-Calculate Shared Limits ---
+    max_vpd = 0
+
+    for reg in regions:
+        v_mean = ds['vpd_realization_mean'].sel(region=reg).values
+        v_std = ds['vpd_realization_std'].sel(region=reg).values
+        current_max_v = np.nanmax(v_mean + 1.96 * v_std)
+        if current_max_v > max_vpd:
+            max_vpd = current_max_v
+
+    # Set Limits with 10% headroom
+    ylim_vpd = [0, max_vpd * 1.1]
+
+    # --- 2. Setup Plot ---
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12), sharex=True, sharey=True)
+    axes_flat = axes.flatten()
+
+    # Define inset positions: [x0, y0, width, height]
+    # Pointing toward the center of the 2x2 grid
+    inset_positions = {
+        0: [0.65, 0.05, 0.32, 0.32],  # Top-Left plot (WNA): Bottom-Right inset
+        1: [-0.02, 0.05, 0.32, 0.32],  # Top-Right plot (CNA): Bottom-Left inset
+        2: [0.65, 0.65, 0.32, 0.32],  # Bottom-Left plot (ENA): Top-Right inset
+        3: [0.03, 0.65, 0.32, 0.32]   # Bottom-Right plot (NCA): Top-Left inset
+    }
+
+    # --- 3. Plotting Loop ---
+    for i, (ax, reg, title) in enumerate(zip(axes_flat, regions, titles)):
+
+        # Extract Data
+        mean_v = ds['vpd_realization_mean'].sel(region=reg).values
+        std_v = ds['vpd_realization_std'].sel(region=reg).values
+        upper_v = mean_v + 1.96 * std_v
+        lower_v = mean_v - 1.96 * std_v
+
+        # Plot Mean Line and Shading
+        l1, = ax.plot(years, mean_v, color=c_vpd, linewidth=3, label='VPD (Mean)')
+        ci_patch = ax.fill_between(years, lower_v, upper_v, color=c_vpd, alpha=0.2, label='95% CI')
+
+        # Aesthetics & Grid
+        ax.set_title(title, fontsize=14, fontweight='bold')
+        ax.set_ylim(ylim_vpd)
+        ax.set_xlim([years[0], years[-1]])
+        ax.grid(True, linestyle=':', alpha=0.6)
+
+        # Panel Label (a)-(d)
+        ax.text(0.0, 1.01, f"({chr(97 + i)})", transform=ax.transAxes, fontsize=16, fontweight='bold', va='bottom', ha='left')
+
+        # Outer Labels
+        if i % 2 == 0: # Left column (index 0, 2)
+            ax.set_ylabel('Vapor Pressure Deficit (kPa)', fontsize=12, fontweight='bold')
+        if i >= 2:     # Bottom row (index 2, 3)
+            ax.set_xlabel('Year', fontsize=12)
+
+        # Legend (Only on Top Left panel)
+        # Sits in the upper left, so it naturally avoids the bottom-right inset for WNA
+        if i == 0:
+            ax.legend(loc='upper left', frameon=False, fontsize=14)
+
+        # --- 4. Centralized Inset Map ---
+        ax_inset = ax.inset_axes(inset_positions[i], projection=ccrs.PlateCarree())
+
+        ax_inset.add_feature(cfeature.LAND, facecolor='lightgray', zorder=1)
+        ax_inset.add_feature(cfeature.OCEAN, facecolor='white', zorder=1)
+        ax_inset.coastlines(linewidth=0.5, zorder=2)
+
+        # Highlight the region
+        reg_idx = ar6_land.map_keys(reg)
+        polygon = ar6_land.polygons[reg_idx]
+
+        ax_inset.add_geometries([polygon], crs=ccrs.PlateCarree(),
+                                facecolor=c_vpd, edgecolor='black', alpha=0.6, zorder=3)
+
+        # Zoom to region bounds + padding
+        min_lon, min_lat, max_lon, max_lat = ar6_land[reg_idx].bounds
+        pad = 12
+        ax_inset.set_extent([min_lon - pad, max_lon + pad, min_lat - pad, max_lat + pad], crs=ccrs.PlateCarree())
+
+        # Outline the inset map box
+        for spine in ax_inset.spines.values():
+            spine.set_edgecolor('black')
+            spine.set_linewidth(0.5)
+
+    plt.tight_layout()
+    plt.subplots_adjust(wspace=0.05, hspace=0.1)
+
+    if save_path:
+        fig.savefig(save_path, bbox_inches='tight', dpi=300)
