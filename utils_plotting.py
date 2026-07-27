@@ -1053,8 +1053,8 @@ def plot_conus_grid(
     if vmax > hard_cap: vmax = hard_cap
 
     col_titles = [
-        r"$\it{High}$ (JJA)", r"$\it{VLHO}$ (JJA)",
-        r"$\it{High}$ (SON)", r"$\it{VLHO}$ (SON)"
+        "High (JJA)", "VLHO (JJA)",
+        "High (SON)", "VLHO (SON)"
     ]
 
     # --- Plotting Loop ---
@@ -1091,16 +1091,17 @@ def plot_conus_grid(
             # Titles & Labels
             if col_idx == 0:
                 ax.text(-0.05, 0.5, str(year), va='center', ha='right',
-                        transform=ax.transAxes, fontsize=14, fontweight='bold', rotation='vertical')
+                        transform=ax.transAxes, fontsize=18, fontweight='bold', rotation='vertical')
 
             if year == years[0]:
-                ax.set_title(col_titles[col_idx], fontsize=12)
+                ax.set_title(col_titles[col_idx], fontsize=18, fontweight='bold', fontstyle='italic')
 
             plot_idx += 1
 
     # --- Shared Colorbar ---
     cbar = fig.colorbar(im, ax=fig.axes, orientation='vertical', fraction=0.02, pad=0.02, aspect=30)
-    cbar.set_label(cbar_label, fontsize=12)
+    cbar.set_label(cbar_label, fontsize=16)
+    cbar.ax.tick_params(labelsize=14)
 
     if save_path:
         fig.savefig(save_path, bbox_inches='tight', dpi=300)
