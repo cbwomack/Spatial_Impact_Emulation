@@ -10,7 +10,7 @@ Start with notebook `0`, which walks through the full EPPA -> FaIR -> MIT Earth 
 
 Notebooks and scripts are organized as:
 0. Test integration of EPPA, FaIR, and the MIT Earth Sampler emulator end-to-end, as described above.
-- `CMIP7`: Generates the FaIR-emulated CMIP7 ScenarioMIP GMST trajectories used in Parts C and D, standing in for the final ScenarioMIP scenarios, which were not yet published at the time of writing. This is copied directly from [Chris Smith's Github](https://github.com/chrisroadmap/cmip7-scenariomip/blob/main/notebooks/scenarios.ipynb).
+- `CMIP7`: Generates the FaIR-emulated CMIP7 ScenarioMIP GMST trajectories used in Parts C and D, standing in for the final ScenarioMIP scenarios, which were not yet published at the time of writing. This is copied directly from a previous version of [Chris Smith's Github](https://github.com/chrisroadmap/cmip7-scenariomip).
 - Part A (`1a` / `2a`): Benchmarks the MIT Earth Sampler against MIT IGSM (MESM) pattern-scaled outputs.
 - Part B (`1b` / `2b`): Emulates a set of EPPA emissions scenarios and computes regional climatological differences between them.
 - Part C (`1c` / `2c`): Emulates and evaluates cumulative and seasonal wet-bulb heat stress under approximate CMIP7 ScenarioMIP scenarios.
@@ -23,11 +23,11 @@ Two distinct scenario sets are used across this work:
 
 | Source | Scenarios | Used in |
 |---|---|---|
-| EPPA | `Ref` (business as usual), `1.5C`, `2.0C` (policies consistent with 1.5/2.0°C of warming by 2100) | Part B |
+| EPPA | `Ref` (business as usual), `1.5C`, `2.0C` (policies consistent with 1.5/2.0°C of warming by 2100) | Parts A, B |
 | CMIP7 ScenarioMIP (FaIR-emulated) | `high-extension`, `medium-extension`, `medium-overshoot`, `low`, `verylow`, `verylow-overshoot` | Parts C, D |
 
 ## Environment
-This repo was developed against the conda environment specified in `environment.yaml`. Note that emulation requires a GPU (CUDA) to run in a reasonable amount of time. <a href="https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#activating-an-environment">See this tutorial for instructions on loading an environment from a .yml.</a>
+This repo was developed against the conda environment specified in `environment.yaml`. Note that emulation requires a GPU to run in a reasonable amount of time. <a href="https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#activating-an-environment">See this tutorial for instructions on loading an environment from a .yml.</a>
 
 ## Data
 The FaIR and EPPA inputs are included directly in this repository, and are laid out as follows:
