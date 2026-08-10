@@ -40,9 +40,13 @@ def plot_benchmark_metrics(
     ds_new: xr.Dataset,
     ds_base: xr.Dataset,
     save_path: str | None = None,
+    diff: bool = False,
 ) -> None:
     """
-    Plots the pre-computed benchmark metrics.
+    Plots the pre-computed benchmark metrics. If `diff` is True, the lower row
+    of each variable shows the baseline-minus-emulator difference (using a
+    diverging colormap centered at 0 and its own colorbar) instead of the raw
+    emulator field.
 
     Parameters:
     -----------
@@ -50,6 +54,9 @@ def plot_benchmark_metrics(
         Output from process_benchmark_data (New Emulator metrics)
     ds_base : xr.Dataset
         Output from process_benchmark_data (Baseline metrics)
+    diff : bool
+        If True, plot IGSM - MIT Earth Sampler differences instead of the raw
+        emulator fields.
     """
     vars_to_plot = ['tas', 'pr', 'hurs', 'sfcWind']
     var_titles = {
@@ -57,6 +64,7 @@ def plot_benchmark_metrics(
         'pr': '[mm/day]', 'sfcWind': '[m/s]'
     }
     var_names = ['Temperature', 'Precipitation', 'Relative Humidity', 'Wind Speed']
+    diff_cmaps = {'tas': cm.vik, 'pr': cm.broc, 'hurs': cm.bam, 'sfcWind': cm.cork}
 
     fig, axes = plt.subplots(8, 3, figsize=(18, 30),
                              subplot_kw={'projection': ccrs.Robinson()})
@@ -91,12 +99,36 @@ def plot_benchmark_metrics(
 
             return (v_min, v_max)
 
+        def get_diff_limits(diff_da):
+            """Calculates vmin/vmax centered at 0 from a difference field."""
+            abs_max = float(np.abs(diff_da.values).max())
+            if abs_max == 0: abs_max = 0.1
+            return (-abs_max, abs_max)
+
         # 2. Determine Limits (Shared Colorbar)
         lims = {
             'mean': get_limits(ds_new, ds_base, var, 'mean', symmetric=True),
             'p95':  get_limits(ds_new, ds_base, var, 'p95',  symmetric=True),
             'std':  get_limits(ds_new, ds_base, var, 'std',  symmetric=False)
         }
+
+        # 2b. Compute differences (IGSM - MIT Earth Sampler) if requested
+        # NOTE: the emulator grid's lat/lon coords are stored as float32 while the
+        # baseline's are float64 - the same physical grid, but not bit-identical, so
+        # subtracting the DataArrays directly would align on lat/lon labels and silently
+        # produce an empty (0-size) result. Subtract the raw arrays instead (both are on
+        # the same (lat, lon) grid by construction) and reattach the baseline's coords.
+        if diff:
+            diff_mean = mean_base.copy(data=mean_base.values - mean_new.values)
+            diff_std  = std_base.copy(data=std_base.values - std_new.values)
+            diff_p95  = p95_base.copy(data=p95_base.values - p95_new.values)
+
+            diff_lims = {
+                'mean': get_diff_limits(diff_mean),
+                'std':  get_diff_limits(diff_std),
+                'p95':  get_diff_limits(diff_p95),
+            }
+            diff_cmap = diff_cmaps[var]
 
         # 3. Plotting Helper
         def plot_map(ax, data, title, vmin, vmax, cmap):
@@ -141,6 +173,25 @@ def plot_benchmark_metrics(
             cb.set_label(label, fontsize=8, labelpad=2)
             return cb
 
+        def add_colorbar_below(fig, ax, im, label):
+            """Adds a horizontal colorbar directly beneath a single axes,
+            styled to match `add_colorbar`."""
+            pos = ax.get_position()
+            cax_height = 0.004
+            cbar_width = pos.width * 0.5
+            gap = 0.012
+
+            cax = fig.add_axes([pos.x0 + (pos.width - cbar_width)/2,
+                                pos.y0 - gap - cax_height,
+                                cbar_width,
+                                cax_height])
+
+            cb = fig.colorbar(im, cax=cax, orientation='horizontal')
+            cb.ax.xaxis.set_ticks_position('top')
+            cb.ax.tick_params(labelsize=8, pad=2)
+            cb.set_label(label, fontsize=8, labelpad=2)
+            return cb
+
         # Row indices
         row_base = i * 2
         row_new  = i * 2 + 1
@@ -154,23 +205,31 @@ def plot_benchmark_metrics(
             titles = ["","",""]
 
         im_mean = plot_map(axes[row_base, 0], mean_base, titles[0], *lims['mean'], cmap=cmap_mean)
-        plot_map(axes[row_new, 0], mean_new, "", *lims['mean'], cmap=cmap_mean)
-
         im_std = plot_map(axes[row_base, 1], std_base, titles[1], *lims['std'], cmap=cmap_std)
-        plot_map(axes[row_new, 1], std_new, "", *lims['std'], cmap=cmap_std)
-
         im_p95 = plot_map(axes[row_base, 2], p95_base, titles[2], *lims['p95'], cmap=cmap_p95)
-        plot_map(axes[row_new, 2], p95_new, "", *lims['p95'], cmap=cmap_p95)
 
         add_colorbar(fig, axes[row_base, 0], axes[row_new, 0], im_mean, var_titles[var])
         add_colorbar(fig, axes[row_base, 1], axes[row_new, 1], im_std, var_titles[var])
         add_colorbar(fig, axes[row_base, 2], axes[row_new, 2], im_p95, var_titles[var])
 
+        if diff:
+            im_diff_mean = plot_map(axes[row_new, 0], diff_mean, "", *diff_lims['mean'], cmap=diff_cmap)
+            im_diff_std  = plot_map(axes[row_new, 1], diff_std, "", *diff_lims['std'], cmap=diff_cmap)
+            im_diff_p95  = plot_map(axes[row_new, 2], diff_p95, "", *diff_lims['p95'], cmap=diff_cmap)
+
+            add_colorbar_below(fig, axes[row_new, 0], im_diff_mean, var_titles[var])
+            add_colorbar_below(fig, axes[row_new, 1], im_diff_std, var_titles[var])
+            add_colorbar_below(fig, axes[row_new, 2], im_diff_p95, var_titles[var])
+        else:
+            plot_map(axes[row_new, 0], mean_new, "", *lims['mean'], cmap=cmap_mean)
+            plot_map(axes[row_new, 1], std_new, "", *lims['std'], cmap=cmap_std)
+            plot_map(axes[row_new, 2], p95_new, "", *lims['p95'], cmap=cmap_p95)
 
         # Labels
+        row_new_label = "IGSM - Earth Sampler" if diff else "MIT Earth Sampler"
         axes[row_base, 0].text(-0.05, 0.5, f"IGSM Pattern Scaling", va='center', ha='right', fontsize=12, transform=axes[row_base, 0].transAxes, fontweight='bold', rotation=90)
         axes[row_base, 0].text(-0.125, -0.17, f"{var_names[i]}", va='center', ha='right', fontsize=12, transform=axes[row_base, 0].transAxes, fontweight='bold', rotation=90)
-        axes[row_new, 0].text(-0.05, 0.5, f"Generative Emulator", va='center', ha='right', fontsize=12, transform=axes[row_new, 0].transAxes, fontweight='bold', rotation=90)
+        axes[row_new, 0].text(-0.05, 0.5, row_new_label, va='center', ha='right', fontsize=12, transform=axes[row_new, 0].transAxes, fontweight='bold', rotation=90)
 
     if save_path:
         fig.savefig(save_path, dpi=300, bbox_inches='tight')
