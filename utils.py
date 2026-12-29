@@ -1,6 +1,6 @@
 # ============================================================
 # Author: Christopher B. Womack
-# Coding assistance provided by Claude Sonnet 5 and Gemini 3.1 Pro.
+# Coding assistance provided by Gemini Neon and Claude Opus 5.5.
 # Responsibility for the final manuscript/code lies entirely with the authors.
 # GAI tools are not listed as authors and do not bear responsibility for the
 # final outcomes.
@@ -14,6 +14,8 @@ import xarray as xr
 # Standard library
 import os
 import pickle
+import re
+from typing import Literal
 
 # I/O
 import netCDF4
@@ -24,6 +26,10 @@ from scipy import stats
 # Geospatial
 import regionmask
 
+# Region files (AR6, Natural Earth) live in the repo, so runs need no download
+GEO_CACHE_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "geo_cache")
+regionmask.set_options(cache_dir=os.path.join(GEO_CACHE_DIR, "regionmask"))
+
 # Progress bars
 from tqdm import tqdm
 
@@ -32,9 +38,9 @@ from fair import FAIR
 from fair.io import read_properties
 from fair.interface import fill, initialise
 
-# MIT Earth Sampler climate emulator
-import climemu
-from climemu.emulators.abstractemulator import AbstractEmulator
+# MIT EarthSampler climate emulator (earthsampler package)
+import earthsampler
+from earthsampler.emulators.abstractemulator import AbstractEmulator
 
 # ============================================================
 # Part A: Benchmarking the MIT Earth Sampler against MIT IGSM outputs
@@ -169,12 +175,22 @@ def process_benchmark_data(
     output_dir: str,
     output_file_emulated: str,
     output_file_base: str,
+    deseasonalize: bool = False,
 ) -> None:
     """
     Loads the raw emulated and baseline datasets, applies unit/NaN patches, and
     computes the mean/std/95th-percentile benchmark metrics for tas, hurs, pr,
     and sfcWind. Saves each set of metrics to its own netCDF file; nothing is
     returned.
+
+    If `deseasonalize` is False, std and p95 pool all (year, month, member)
+    samples and include the seasonal cycle. If True, the metrics separate the two sources of variability:
+    - `{var}_interannual_std`: std across years at a fixed calendar month and
+      member, root-mean-square averaged over months and members.
+    - `{var}_spread`: std across members at a fixed year and month (spread
+      across realizations), root-mean-square averaged over years and months.
+    - `{var}_anom_p95`: 95th percentile of the departures from the monthly
+      climatology of the period.
     """
     os.makedirs(output_dir, exist_ok=True)
     output_path_emulated = os.path.join(output_dir, output_file_emulated)
@@ -213,6 +229,21 @@ def process_benchmark_data(
 
         # --- 3. Compute Metrics ---
 
+        if deseasonalize:
+            x_new = ds_new_raw[var]
+            if 'forcing' in x_new.dims:
+                x_new = x_new.isel(forcing=0, drop=True)
+            x_new = x_new.load()
+            x_base = split_year_month(ds_base_raw[var]).load()
+
+            for x, ds_out in ((x_new, ds_metrics_new), (x_base, ds_metrics_base)):
+                ds_out[f"{var}_mean"] = x.mean(dim=['time', 'month', 'member'])
+                ds_out[f"{var}_interannual_std"] = np.sqrt(x.var(dim='time', ddof=1).mean(dim=['month', 'member']))
+                ds_out[f"{var}_spread"] = np.sqrt(x.var(dim='member', ddof=1).mean(dim=['time', 'month']))
+                anom = x - x.mean(dim=['time', 'member'])
+                ds_out[f"{var}_anom_p95"] = anom.quantile(0.95, dim=['time', 'month', 'member'], skipna=False).drop_vars('quantile')
+            continue
+
         # NOTE: the emulated data has separate 'time' (year) and 'month' dims, while the
         # baseline's single 'time' axis already spans every (year, month) combination -
         # both must be pooled together here so the two are computed over the same set of
@@ -227,25 +258,92 @@ def process_benchmark_data(
         ds_metrics_base[f"{var}_std"]  = ds_base_raw[var].std(dim='time').mean(dim='member').compute()
         ds_metrics_base[f"{var}_p95"]  = ds_base_raw[var].quantile(0.95, dim=['time', 'member']).compute()
 
+    for ds_out in (ds_metrics_new, ds_metrics_base):
+        ds_out.attrs['deseasonalize'] = int(deseasonalize)
+
     ds_metrics_new.to_netcdf(output_path_emulated)
     ds_metrics_base.to_netcdf(output_path_base)
 
     return
 
+def split_year_month(da: xr.DataArray) -> xr.DataArray:
+    """
+    Splits a monthly datetime 'time' axis into separate 'time' (year) and
+    'month' dimensions, matching the layout of the emulated benchmark data.
+    """
+    da = da.assign_coords(
+        year=('time', da['time'].dt.year.values),
+        month=('time', da['time'].dt.month.values),
+    )
+    da = da.set_index(time=['year', 'month']).unstack('time')
+    return da.rename({'year': 'time'})
+
+def benchmark_cell_departures(
+    emulator_path: str,
+    baseline_path: str,
+    var: str,
+    lat: float,
+    lon: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Returns the monthly departures of `var` from the monthly climatology of the
+    period at the grid cell nearest to (`lat`, `lon`), as (member, year * month)
+    arrays for MIT EarthSampler and the IGSM. Each method uses its own
+    climatology, so their different baselines cancel.
+    """
+    x_new = xr.open_dataset(emulator_path)[var]
+    if 'forcing' in x_new.dims:
+        x_new = x_new.isel(forcing=0, drop=True)
+    x_new = x_new.sel(lat=lat, lon=lon % 360, method='nearest').load()
+    x_base = xr.open_dataset(f"{baseline_path}_{var}.nc")[var]
+    x_base = split_year_month(x_base.sel(lat=lat, lon=lon % 360, method='nearest').load())
+
+    departures = []
+    for x in (x_new, x_base):
+        dep = (x - x.mean(dim=['time', 'member'])).transpose('member', 'time', 'month')
+        departures.append(dep.values.reshape(dep.sizes['member'], -1))
+    return departures[0], departures[1]
+
 # ============================================================
 # Part B: EPPA ensemble emulation and regional climatological comparisons
 # ============================================================
+
+SLCF_SPECIES = ['Sulfur', 'BC', 'OC', 'NH3', 'NOx', 'VOC', 'CO', 'NOx aviation']
+
+# Three-layer energy balance parameters that reproduce each ESM in FaIR
+FAIR_CLIMATE_PARAMS: dict[str, dict[str, list[float] | float | bool | int]] = {
+    "MPI-ESM1-2-LR": {
+        'ocean_heat_capacity': [5.1522213710251, 10.6633777019278, 94.8353723689027],
+        'ocean_heat_transfer': [1.40141603300644, 1.94699560635135, 1.07437754098766],
+        'deep_ocean_efficacy': 1.26103647164075,
+        'gamma_autocorrelation': 2.40273170969142,
+        'sigma_eta': 0.466031501856091,
+        'sigma_xi': 0.714647137414637,
+        'forcing_4co2': 8.93174508612175,
+        'stochastic_run': False,
+        'use_seed': True,
+        'seed': 42
+    },
+}
 
 def run_fair_co2_equiv(
     df_co2_equiv: pd.DataFrame,
     EPPA_start_year_half: float,
     model: str = 'MPI-ESM1-2-LR',
+    non_co2_mode: Literal['zero', 'ssp245_slcf'] = 'zero',
 ) -> FAIR:
     """
-    Runs a FaIR ensemble in which each member's future CO2 emissions are
-    replaced by one column of `df_co2_equiv` (a CO2-equivalent EPPA scenario),
-    while pre-EPPA history and non-CO2 forcing are taken from an SSP2-4.5
-    reference run.
+    Runs a FaIR ensemble in which each member's future 'CO2 FFI' emissions are
+    replaced by one column of `df_co2_equiv` (a CO2-equivalent EPPA scenario).
+    Emissions before `EPPA_start_year_half` follow SSP2-4.5 for all species;
+    solar and volcanic forcing follow SSP2-4.5 throughout.
+
+    After `EPPA_start_year_half`, `non_co2_mode` sets the other emitted species:
+    - 'zero': all species other than 'CO2 FFI' are set to zero, including
+      aerosols and their precursors.
+    - 'ssp245_slcf': aerosols and their precursors (`SLCF_SPECIES`) keep their
+      SSP2-4.5 emissions. Other species stay at zero, as the CO2-eq total
+      already includes the non-CO2 greenhouse gases.
     """
 
     n_members = df_co2_equiv.shape[1]
@@ -289,25 +387,20 @@ def run_fair_co2_equiv(
     co2_ffi_idx = f.species.index('CO2 FFI')
     f.emissions[EPPA_start_idx:, :, 0, co2_ffi_idx] = df_co2_equiv.values
 
-    # MPI parameters
-    if model == "MPI-ESM1-2-LR":
-        params = {
-            'ocean_heat_capacity': [5.1522213710251, 10.6633777019278, 94.8353723689027],
-            'ocean_heat_transfer': [1.40141603300644, 1.94699560635135, 1.07437754098766],
-            'deep_ocean_efficacy': 1.26103647164075,
-            'gamma_autocorrelation': 2.40273170969142,
-            'sigma_eta': 0.466031501856091,
-            'sigma_xi': 0.714647137414637,
-            'forcing_4co2': 8.93174508612175,
-            'stochastic_run': False,
-            'use_seed': True,
-            'seed': 42
-        }
-    else:
+    # Keep SSP2-4.5 aerosol and precursor emissions after the EPPA start year
+    if non_co2_mode == 'ssp245_slcf':
+        for specie in SLCF_SPECIES:
+            specie_idx = f.species.index(specie)
+            ssp_future = f_ref.emissions[EPPA_start_idx:, 0, 0, specie_idx].values
+            f.emissions[EPPA_start_idx:, :, 0, specie_idx] = ssp_future[:, np.newaxis]
+    elif non_co2_mode != 'zero':
+        raise ValueError(f"Error: non_co2_mode ({non_co2_mode}) not recognized.")
+
+    if model not in FAIR_CLIMATE_PARAMS:
         raise ValueError(f"Error: model ({model}) not recognized.")
 
     # Fill climate configurations
-    for param, value in params.items():
+    for param, value in FAIR_CLIMATE_PARAMS[model].items():
         fill(f.climate_configs[param], value, config=model)
 
     initialise(f.concentration, f.species_configs['baseline_concentration'])
@@ -379,16 +472,18 @@ def EPPA_to_FaIR(
     EPPA_start_year_half: float,
     is_csv: bool,
     save_path: str | None = None,
+    non_co2_mode: Literal['zero', 'ssp245_slcf'] = 'zero',
 ) -> tuple[FAIR, dict[str, np.ndarray], dict[str, np.ndarray]]:
     """
     Runs `load_EPPA_emissions` + `run_fair_co2_equiv` for each EPPA sheet/scenario
     and collects the resulting CO2 FFI emissions and surface temperature ensembles.
+    `non_co2_mode` is passed to `run_fair_co2_equiv`.
     """
 
     f_emis_dict, f_temp_dict = {}, {}
     for sheet_name in EPPA_sheets:
         EPPA_df = load_EPPA_emissions(EPPA_path, EPPA_start_year, is_csv, sheet_name, save_path=save_path)
-        f = run_fair_co2_equiv(EPPA_df, EPPA_start_year_half)
+        f = run_fair_co2_equiv(EPPA_df, EPPA_start_year_half, non_co2_mode=non_co2_mode)
         f_emis_dict[sheet_name] = np.squeeze(f.emissions.loc[dict(specie='CO2 FFI')].values)
         f_temp_dict[sheet_name] = np.squeeze(f.temperature.loc[dict(layer=0)].values)
 
@@ -403,10 +498,13 @@ def generate_scenario_ensembles(
     output_file: str,
     n_samples: int = 50,
     add_climatology: bool = False,
+    seed: int | None = None,
 ) -> xr.Dataset:
     """
     Generates (or loads, if already on disk) `n_samples` emulator realizations
     for a single scenario/GMST at one month or a list of months (e.g. a season).
+    If `seed` is given, month m uses seed + m, so the draws are reproducible;
+    otherwise the emulator draws a random seed for each call.
     """
 
     # Create output directory
@@ -424,7 +522,10 @@ def generate_scenario_ensembles(
 
     monthly_runs = []
     for m in months_list:
-        ds_m = emulator(gmst, m, xarray=True)
+        if seed is None:
+            ds_m = emulator(gmst, m, xarray=True)
+        else:
+            ds_m = emulator(gmst=gmst, month=m, seed=seed + m, xarray=True)
         monthly_runs.append(ds_m)
 
     if len(monthly_runs) > 1:
@@ -460,16 +561,21 @@ def compare_warming_levels_regional(
     gmst_2: float,
     month: int,
     fdr_q: float = 0.05,
+    land_only: bool = False,
 ) -> xr.Dataset:
     """
     Compares two warming levels for all member-resolved variables using a
     Welch's t-test with Benjamini-Hochberg FDR control, aggregated to
-    area-weighted means over the IPCC AR6 land regions.
+    area-weighted means over the IPCC AR6 land regions. If `land_only` is
+    True, ocean grid cells inside the AR6 polygons are excluded from the
+    regional means.
     """
     # 1. Define the IPCC AR6 Land Regions mask
     print("Applying IPCC AR6 regional mask...")
     ar6_regions = regionmask.defined_regions.ar6.land
     mask = ar6_regions.mask(ds_1.lon, ds_1.lat)
+    if land_only:
+        mask = mask.where(get_land_mask(ds_1))
 
     variables = [v for v in ds_1.data_vars if 'member' in ds_1[v].dims]
     print(f"Analyzing variables at regional level: {variables}")
@@ -541,7 +647,8 @@ def compare_warming_levels_regional(
         attrs={
             "description": f"IPCC AR6 Regional comparison: GMST {gmst_1} vs {gmst_2}",
             "month": month,
-            "fdr_q": fdr_q
+            "fdr_q": fdr_q,
+            "land_only": int(land_only),
         }
     )
 
@@ -556,11 +663,12 @@ def compute_and_save_stats(
     output_dir: str,
     output_file: str,
     fdr_q: float = 0.05,
+    land_only: bool = False,
 ) -> xr.Dataset:
     """
     Computes regional warming-level comparison statistics via
     `compare_warming_levels_regional`, or loads them from disk if the output
-    file already exists.
+    file already exists. `land_only` is passed to `compare_warming_levels_regional`.
     """
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, output_file)
@@ -578,7 +686,8 @@ def compute_and_save_stats(
         gmst_1=gmst_1,
         gmst_2=gmst_2,
         month=month,
-        fdr_q=fdr_q
+        fdr_q=fdr_q,
+        land_only=land_only,
     )
 
     # 3. Save to disk for future runs
@@ -586,17 +695,18 @@ def compute_and_save_stats(
 
     return ds_stats
 
-def load_seasonal_data(target_scenarios: list[str]) -> xr.Dataset:
+def load_seasonal_data(target_scenarios: list[str], prefix: str = "EPPA") -> xr.Dataset:
     """
     Loads the pre-generated JJA/DJF absolute-value datasets for each EPPA
     scenario (from `generate_scenario_ensembles`) and combines them into a
-    single dataset with 'scenario' and 'season' dimensions.
+    single dataset with 'scenario' and 'season' dimensions. `prefix` selects
+    the scenario folder prefix (default 'EPPA').
     """
     scenario_datasets = []
 
     for scenario in target_scenarios:
         season_datasets = []
-        processed_dir = f"data/emulated/processed/scenario/EPPA_{scenario}"
+        processed_dir = f"data/emulated/processed/scenario/{prefix}_{scenario}"
 
         for season in ["JJA", "DJF"]:
             output_path = os.path.join(processed_dir, f"absolute_{season}_2100.nc")
@@ -616,6 +726,124 @@ def load_seasonal_data(target_scenarios: list[str]) -> xr.Dataset:
 # ============================================================
 # Part C: Emulating CMIP7 Wet Bulb Temperature
 # ============================================================
+
+CMIP7_GMST_PATH: str = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "data", "FaIR", "outputs", "tas_CMIP7_final_MPI.nc")
+CMIP7_IIASA_PREFIX: str = 'Climate Assessment|Harmonized and Infilled|Emissions|'
+_CMIP7_IIASA_NAMES: dict[str, str] = {
+    'CO2|Energy and Industrial Processes': 'CO2 FFI', 'CO2|AFOLU': 'CO2 AFOLU',
+    'HFC43-10': 'HFC-4310mee', 'cC4F8': 'c-C4F8',
+}
+# Same quantity under two labels
+_CMIP7_UNIT_ALIASES: set[tuple[str, str]] = {('kt HFC4310/yr', 'kt HFC4310mee/yr')}
+
+def _iiasa_to_fair_name(variable: str) -> str:
+    """Converts an IIASA emissions variable name (e.g. '...|Emissions|CFC11') to its FaIR specie name ('CFC-11')."""
+    name = variable.removeprefix(CMIP7_IIASA_PREFIX)
+    name = _CMIP7_IIASA_NAMES.get(name, name.removeprefix('HFC|'))
+    return _CMIP7_IIASA_NAMES.get(name, re.sub(r'^(CFC|HCFC|HFC|Halon)(\d)', r'\1-\2', name))
+
+def build_cmip7_emissions(
+    repo_csv: str,
+    iiasa_xlsx: str,
+    splice_year: int = 2023,
+    blend_years: int = 50,
+) -> pd.DataFrame:
+    """
+    Builds FaIR emissions (1750-2500) for the seven final ScenarioMIP-CMIP7 markers.
+
+    - Before `splice_year`: history from the cmip7-scenariomip repo file `repo_csv`.
+    - `splice_year` to 2100: final harmonised and infilled IIASA marker emissions
+      (`iiasa_xlsx`, Zenodo 10.5281/zenodo.19825038).
+    - After 2100: the indicative repo extensions, shifted by the 2100 difference
+      (IIASA - repo). The shift falls linearly to zero over `blend_years`.
+      Species other than CO2 are clipped at zero.
+
+    Rows keep the layout of `repo_csv`; scenarios match through the `model` column.
+    """
+    df_repo = pd.read_csv(repo_csv)
+    df_iiasa = pd.read_excel(iiasa_xlsx, sheet_name='data')
+    df_iiasa = df_iiasa[df_iiasa['variable'].str.startswith(CMIP7_IIASA_PREFIX)].copy()
+    df_iiasa['specie'] = df_iiasa['variable'].map(_iiasa_to_fair_name)
+    df_iiasa = df_iiasa.set_index(['model', 'specie'])
+
+    splice_cols = [f"{y}.5" for y in range(splice_year, 2101)]
+    blend_cols = [f"{y}.5" for y in range(2101, 2101 + blend_years)]
+    weights = 1 - (np.arange(2101, 2101 + blend_years) - 2100) / blend_years
+
+    df_out = df_repo.copy()
+    for i, row in df_repo.iterrows():
+        final = df_iiasa.loc[(row['model'], row['variable'])]
+        if final['unit'] != row['unit'] and (row['unit'], final['unit']) not in _CMIP7_UNIT_ALIASES:
+            raise ValueError(f"Unit mismatch for {row['model']} {row['variable']}: {row['unit']} vs {final['unit']}")
+
+        df_out.loc[i, splice_cols] = final[[str(y) for y in range(splice_year, 2101)]].values.astype(float)
+        offset = float(final['2100']) - float(row['2100.5'])
+        blended = row[blend_cols].values.astype(float) + offset * weights
+        if not row['variable'].startswith('CO2'):
+            blended = np.clip(blended, 0, None)
+        df_out.loc[i, blend_cols] = blended
+
+    return df_out
+
+def run_fair_cmip7(
+    emissions: pd.DataFrame,
+    forcing_file: str,
+    scenarios: list[str],
+    model: str = 'MPI-ESM1-2-LR',
+    start_year: int = 1850,
+    end_year: int = 2500,
+) -> FAIR:
+    """
+    Runs FaIR for ScenarioMIP-CMIP7 emissions with the single-ESM configuration of
+    `run_fair_co2_equiv` (default species configs, `FAIR_CLIMATE_PARAMS[model]`,
+    temperature zero at `start_year`). Solar and volcanic forcing come from
+    `forcing_file`. The CMIP7 data have no separate aviation NOx, so contrails are
+    left out.
+    """
+    if model not in FAIR_CLIMATE_PARAMS:
+        raise ValueError(f"Error: model ({model}) not recognized.")
+
+    species, properties = read_properties()
+    for specie in ('NOx aviation', 'Contrails'):
+        species.remove(specie)
+        properties.pop(specie)
+
+    f = FAIR()
+    f.define_time(start_year, end_year + 1, 1)
+    f.define_scenarios(scenarios)
+    f.define_configs([model])
+    f.define_species(species, properties)
+    f.allocate()
+    f.fill_species_configs()
+    f.fill_from_pandas(mode='emissions', df=emissions.copy())
+    f.fill_from_csv(forcing_file=forcing_file)
+
+    for param, value in FAIR_CLIMATE_PARAMS[model].items():
+        fill(f.climate_configs[param], value, config=model)
+
+    initialise(f.concentration, f.species_configs['baseline_concentration'])
+    initialise(f.forcing, 0)
+    initialise(f.temperature, 0)
+    initialise(f.cumulative_emissions, 0)
+    initialise(f.airborne_emissions, 0)
+
+    f.run(progress=False)
+
+    return f
+
+def load_cmip7_gmst(
+    scenarios: list[str],
+    years: np.ndarray | int,
+    path: str = CMIP7_GMST_PATH,
+) -> dict[str, np.ndarray]:
+    """
+    Returns the FaIR GMST (°C relative to 1850, MPI-ESM1-2-LR configuration) of each
+    final ScenarioMIP-CMIP7 scenario at timebounds `years`, as written by
+    1c_run_FaIR_CMIP7.py.
+    """
+    gmst = xr.load_dataset(path)['gmst']
+    return {s: gmst.sel(scenario=s, timebounds=years).values for s in scenarios}
 
 def add_wet_bulb(ds: xr.Dataset) -> xr.Dataset:
     """
@@ -772,16 +1000,20 @@ def generate_seasonal_data(
     output_dir: str,
     output_file: str,
     n_samples: int = 50,
+    target_months: list[int] | None = None,
+    seed: int | None = None,
 ) -> xr.Dataset:
     """
-    Generates JJA + DJF wet-bulb temperature samples for each scenario's target GMST,
+    Generates wet-bulb temperature samples for each scenario's target GMST,
     saving incrementally as xarray datasets to allow resuming (checkpoint per scenario,
-    combined into one master dataset at the end).
+    combined into one master dataset at the end). `target_months` defaults to
+    JJA + DJF. If `seed` is given, scenario i and month m use seed + 100 * i + m.
     """
 
     os.makedirs(output_dir, exist_ok=True)
 
-    target_months = [6, 7, 8, 12, 1, 2]
+    if target_months is None:
+        target_months = [6, 7, 8, 12, 1, 2]
 
     emulator.compile(n_samples=n_samples)
 
@@ -790,7 +1022,7 @@ def generate_seasonal_data(
     scenario_datasets = []
 
     # 1. Loop over scenarios
-    for name, gmst in scenario_gmst_dict.items():
+    for i_scn, (name, gmst) in enumerate(scenario_gmst_dict.items()):
         print(f"\nProcessing Scenario: {name} (GMST={gmst:.2f}°C)")
 
         # 2. Create a scenario-specific checkpoint file path
@@ -817,7 +1049,10 @@ def generate_seasonal_data(
                 pbar.set_description(f"{name} | month {month:02d} | ΔΤ={gmst:.2f}")
 
                 clim_m = emulator.climatology.sel(month=month)
-                ds_anom = emulator(gmst, month, xarray=True)
+                if seed is None:
+                    ds_anom = emulator(gmst, month, xarray=True)
+                else:
+                    ds_anom = emulator(gmst=gmst, month=month, seed=seed + 100 * i_scn + month, xarray=True)
 
                 ds_month = xr.Dataset()
                 ds_month['tas'] = (ds_anom['tas'] + clim_m['tas']) - 273.15
@@ -1159,7 +1394,7 @@ def load_picontrol_climatology(
     Coordinates are cast to float32 for consistent dtype across all scenarios.
     """
     print("Building emulator and loading piControl climatology...")
-    emulator = climemu.build_emulator(name=esm, variables=variables)
+    emulator = earthsampler.build_emulator(esm, variables=variables)
 
     if annual_mean:
         piControl_climatology = emulator._load_climatology().mean("month")

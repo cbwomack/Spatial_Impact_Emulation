@@ -1,0 +1,53 @@
+[project]
+name = "spatial-impact-emulation"
+version = "0.1.0"
+description = "Spatially explicit climate impact emulation: EPPA -> FaIR -> MIT EarthSampler"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+# Direct dependencies, pinned to match environment.yaml; uv resolves the rest.
+# Non-Python conda packages (cdo, eccodes, magics, udunits2) have no PyPI
+# equivalent: use `module load cdo` on ORCD, or the conda environment.
+dependencies = [
+    "bottleneck==1.6.0",
+    "cartopy==0.25.0",
+    "cftime==1.6.5",
+    "cmcrameri==1.9",
+    "cmocean==4.0.3",
+    "dask==2026.6.0",
+    "diffrax==0.7.2",
+    "earthsampler==0.2.0",
+    "einops==0.8.2",
+    "equinox==0.13.8",
+    "fair==2.2.4",
+    "geopandas==1.1.4",
+    "huggingface-hub==0.35.3",
+    "jax==0.7.2",
+    # CUDA wheels exist only for Linux; macOS gets the CPU build
+    "jax[cuda12]==0.7.2; sys_platform == 'linux'",
+    "jaxtyping==0.3.11",
+    "matplotlib==3.11.0",
+    "netcdf4==1.7.4",
+    "numpy==2.3.5",
+    "openpyxl==3.1.5",
+    "pandas==3.0.3",
+    "pooch==1.9.0",
+    "psutil==7.2.2",
+    "pyproj==3.7.2",
+    "pyyaml==6.0.3",
+    "rasterio==1.4.4",
+    "regionmask==0.13.0",
+    "requests==2.34.2",
+    "scipy==1.17.1",
+    "shapely==2.1.2",
+    "tqdm==4.68.3",
+    "xarray==2025.12.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel==7.3.0",
+    "ipywidgets==8.1.8",
+]
+
+[tool.uv]
+package = false

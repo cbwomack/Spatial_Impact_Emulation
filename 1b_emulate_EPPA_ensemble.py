@@ -1,13 +1,13 @@
 # ============================================================
 # Author: Christopher B. Womack
-# Coding assistance provided by Claude Sonnet 5 and Gemini 3.1 Pro.
+# Coding assistance provided by Gemini Neon and Claude Opus 5.5.
 # Responsibility for the final manuscript/code lies entirely with the authors.
 # GAI tools are not listed as authors and do not bear responsibility for the
 # final outcomes.
 # ============================================================
 
 # Imports
-import climemu
+import earthsampler
 import numpy as np
 import utils
 import os
@@ -37,7 +37,7 @@ f, f_emis_dict, f_temp_dict = utils.EPPA_to_FaIR(EPPA_SHEETS, EPPA_PATH_RAW,
 
 # Instantiate emulator
 print("Downloading weights and compiling...")
-emulator = climemu.build_emulator(ESM)
+emulator = earthsampler.build_emulator(ESM)
 emulator.load()
 
 # Target GMSTs

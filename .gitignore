@@ -185,43 +185,26 @@ cython_debug/
 *.png
 
 
-# VS Code
-.vscode/
-CLAUDE.md
-
-# Claude context files (personal working files)
-.claude/scratchpad.md
-.claude/handoff.md
-.claude/errors.md
-.claude/activity.log
-.claude/archive/
-.claude/learnings.md
-
-# Wandb
-wandb/
-*.interactive
-
-# Sandbox directories
-**/sandbox
-
 # OS generated files
 .DS_Store
 
-# Additional
-MITEarthSampler/
-committee_figs/
+# Large data outputs (stored on Zenodo)
 data/downscaled/
 data/emulated/
 data/impacts/
 data/climemu_outputs/
 data/processed/
 data/*.nc
-Figures/
-.claude
+data/geo_cache/
 
 # Un-ignore the small FaIR/EPPA inputs needed to reproduce the pipeline
-# (everything else under data/ is too large for GitHub - see README)
 !data/EPPA/
 !data/EPPA/**
 !data/FaIR/
 !data/FaIR/**
+# Downloaded third-party inputs (IIASA license forbids redistribution)
+data/FaIR/external/
+
+# Track the final manuscript figures in figures/
+!figures/
+!figures/*.png

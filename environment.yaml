@@ -191,10 +191,10 @@ dependencies:
       - click==8.4.2
       - click-plugins==1.1.1.2
       - cligj==0.7.2
-      - climemu==0.1.12
       - cloudpickle==3.1.2
       - dask==2026.6.0
       - diffrax==0.7.2
+      - earthsampler==0.2.0
       - einops==0.8.2
       - equinox==0.13.8
       - et-xmlfile==2.0.0
